@@ -451,7 +451,7 @@ test('opens imported text with template whitespace as visible editable text', as
   expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight + 1);
 });
 
-test('preserves a sibling-constrained first-line indent while editing', async ({ page }) => {
+test('edits a shared-owner text cluster after dragging all members', async ({ page }) => {
   const fixture = siblingConstrainedTextScene();
   const work = {
     id: 'sibling-work',
@@ -484,19 +484,121 @@ test('preserves a sibling-constrained first-line indent while editing', async ({
     x: bounds!.x + 550 * bounds!.width / 800,
     y: bounds!.y + 194 * bounds!.height / 450,
   };
+  const labelPoint = {
+    x: bounds!.x + 450 * bounds!.width / 800,
+    y: bounds!.y + 174 * bounds!.height / 450,
+  };
+  const backgroundPoint = {
+    x: bounds!.x + 200 * bounds!.width / 800,
+    y: bounds!.y + 330 * bounds!.height / 450,
+  };
+  const selection = page.getByTestId('scene-selection');
+  await page.mouse.click(labelPoint.x, labelPoint.y);
+  const labelSelection = await selection.boundingBox();
+  expect(labelSelection).not.toBeNull();
+  await page.mouse.click(backgroundPoint.x, backgroundPoint.y);
   await page.mouse.click(point.x, point.y);
+  const bodySelection = await selection.boundingBox();
+  expect(bodySelection).toEqual(labelSelection);
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down();
+  await page.mouse.move(point.x + 20, point.y + 10);
+  await page.mouse.up();
+  const movedSelection = await selection.boundingBox();
+  expect(movedSelection).not.toBeNull();
+  expect(movedSelection!.x).toBeCloseTo(bodySelection!.x + 20, 0);
+  expect(movedSelection!.y).toBeCloseTo(bodySelection!.y + 10, 0);
   await page.waitForTimeout(50);
-  await page.mouse.click(point.x, point.y);
+  await page.mouse.click(point.x + 20, point.y + 10);
 
   const editor = page.getByLabel('文字内容');
   await expect(editor).toBeFocused();
-  await expect(editor).toHaveValue(fixture.bodyText);
-  await expect(editor).toHaveCSS('text-indent', '80px');
-  const metrics = await editor.evaluate((input: HTMLTextAreaElement) => ({
+  await expect(editor).toContainText(`权力导向｜${fixture.bodyText}`);
+  await expect(editor.locator('span')).toHaveCount(3);
+  const metrics = await editor.evaluate((input: HTMLElement) => ({
     clientHeight: input.clientHeight,
     scrollHeight: input.scrollHeight,
     lineHeight: Number.parseFloat(getComputedStyle(input).lineHeight),
   }));
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.lineHeight * 1.5);
   expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight + 1);
+});
+
+test('edits a shared-owner text cluster in one styled field and saves v2 topology', async ({ page }) => {
+  const fixture = siblingConstrainedTextScene();
+  const work = {
+    id: 'cluster-work',
+    name: '共享文本组测试',
+    type: 'presentation',
+    revision: 1,
+    page_count: 1,
+    pages: [{ id: 'cluster-page-1', position: 1, title: '共享文本组' }],
+    latest_export: null,
+  };
+  let savedScene = fixture.scene;
+  let savedEditor: any = { version: 1, text: {} };
+  let revision = 1;
+  await page.route('**/api/v1/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && path === '/api/v1/works/cluster-work')
+      return route.fulfill({ json: { ...work, revision } });
+    if (request.method() === 'GET' && path === '/api/v1/works/cluster-work/pages/cluster-page-1')
+      return route.fulfill({ json: { ...work.pages[0], scene_hash: 'c'.repeat(64), scene: savedScene, editor: savedEditor } });
+    if (request.method() === 'PUT' && path === '/api/v1/works/cluster-work/pages/cluster-page-1') {
+      const body = request.postDataJSON() as { scene: typeof savedScene; editor: any };
+      savedScene = body.scene;
+      savedEditor = body.editor;
+      revision += 1;
+      return route.fulfill({ json: { work_revision: revision, page_id: 'cluster-page-1', scene_hash: 'd'.repeat(64), editor: savedEditor, saved_at: new Date().toISOString() } });
+    }
+    throw new Error(`Unexpected request: ${request.method()} ${path}`);
+  });
+
+  await page.goto('/edit/cluster-work');
+  const host = page.locator('.work-canvas-host');
+  await expect(host.locator('canvas')).toBeVisible();
+  const bounds = await host.boundingBox();
+  expect(bounds).not.toBeNull();
+  const point = {
+    x: bounds!.x + 450 * bounds!.width / 800,
+    y: bounds!.y + 174 * bounds!.height / 450,
+  };
+  await page.mouse.click(point.x, point.y);
+  await expect(page.getByTestId('scene-selection')).toBeVisible();
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down();
+  await page.mouse.move(point.x + 30, point.y + 12);
+  await page.mouse.up();
+  await page.getByRole('button', { name: '保存' }).click();
+  await expect(page.getByText('已保存 · v2')).toBeVisible();
+  expect(savedEditor.version).toBe(2);
+  expect(Object.values(savedEditor.clusters)).toHaveLength(1);
+
+  await page.reload();
+  await expect(host.locator('canvas')).toBeVisible();
+  const movedPoint = { x: point.x + 30, y: point.y + 12 };
+  await page.mouse.dblclick(movedPoint.x, movedPoint.y);
+  const editor = page.getByRole('textbox', { name: '文字内容' });
+  await expect(editor).toBeVisible();
+  await expect(editor).toContainText('权力导向｜服务既有权力目标时，未必能保护弱势者');
+  await expect(editor.locator('span')).toHaveCount(3);
+
+  await editor.fill('权力导向｜策略调整后的完整说明');
+  await expect(editor).toContainText('权力导向｜策略调整后的完整说明');
+  await page.getByRole('button', { name: '保存' }).click();
+  await expect(page.getByText('已保存 · v3')).toBeVisible();
+  expect(savedEditor.version).toBe(2);
+  expect(Object.values(savedEditor.clusters)).toHaveLength(1);
+  expect(Object.values(savedEditor.clusters)[0]).toMatchObject({
+    memberNodeIds: ['label', 'divider', 'text'],
+  });
+  const memberTexts = ['label', 'divider', 'text'].map((nodeId) =>
+    savedScene.nodes.find((node) => node.id === nodeId)!.kind === 'text'
+      ? (savedScene.nodes.find((node) => node.id === nodeId) as any).text.sourceText
+      : '',
+  );
+  expect(memberTexts.join('')).toBe('权力导向｜策略调整后的完整说明');
+  expect(savedScene.textInventory.map((item) => item.sourceText).join(''))
+    .toContain('权力导向｜策略调整后的完整说明');
 });

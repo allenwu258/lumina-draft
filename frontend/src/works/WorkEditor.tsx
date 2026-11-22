@@ -6,15 +6,22 @@ import {
 import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
 import { sceneRequest } from '../scene/scene-api';
 import { SceneCanvas } from './SceneCanvas';
+import { findTextCluster, textClusterMap } from './text-cluster';
 import {
+  clusterLayout,
+  distributeClusterText,
   normalizeEditor,
+  reflowTextCluster,
   reflowTextNode,
+  saveClusterLayout,
   editableText,
   selectedTextStyle,
   textLayout,
   translateScene,
+  translateSceneNodes,
   translateTextLayouts,
   type SelectionTarget,
+  type EditTarget,
   type TextAlign,
   type WorkEditorState,
 } from './scene-edit';
@@ -62,7 +69,7 @@ export function WorkEditor({ workId }: { workId: string }) {
   const [savedPage, setSavedPage] = useState<{ scene: SceneIR; editor: WorkEditorState } | null>(null);
   const [activePageId, setActivePageId] = useState('');
   const [selected, setSelected] = useState<SelectionTarget | null>(null);
-  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [editingTarget, setEditingTarget] = useState<EditTarget | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -117,7 +124,7 @@ export function WorkEditor({ workId }: { workId: string }) {
     setPage(null);
     setSavedPage(null);
     setSelected(null);
-    setEditingNodeId(null);
+    setEditingTarget(null);
     sceneRequest<WorkPageDocument>(`/works/${workId}/pages/${activePageId}`, { signal: controller.signal, cache: 'no-cache' })
       .then((value) => {
         if (controller.signal.aborted) return;
@@ -286,13 +293,62 @@ export function WorkEditor({ workId }: { workId: string }) {
     }
   }
 
-  function moveSelection(rootId: string, dx: number, dy: number) {
+  function moveSelection(target: SelectionTarget, dx: number, dy: number) {
     setPage((value) => {
       if (!value) return value;
-      const scene = translateScene(value.scene, rootId, dx, dy);
-      const editor = translateTextLayouts(value.editor, value.scene, scene);
+      const cluster = target.memberNodeIds.length > 1
+        ? findTextCluster(value.scene, target.clusterId, value.editor.clusters)
+        : null;
+      const scene = target.memberNodeIds.length > 1
+        ? translateSceneNodes(value.scene, target.memberNodeIds, dx, dy)
+        : translateScene(value.scene, target.selectionRootId, dx, dy);
+      let editor = translateTextLayouts(value.editor, value.scene, scene);
+      if (cluster) {
+        const layout = clusterLayout(value.scene, cluster, value.editor);
+        editor = saveClusterLayout(editor, cluster, {
+          ...layout,
+          box: { ...layout.box, x: layout.box.x + dx, y: layout.box.y + dy },
+          baseline: layout.baseline + dy,
+        });
+      }
       return { ...value, scene, editor };
     });
+  }
+
+  function updateCluster(target: EditTarget, nextText: string, caretOffset: number) {
+    const current = pageRef.current;
+    if (!current) return;
+    if (target.kind === 'node') {
+      updateText(target.id, { sourceText: nextText });
+      return;
+    }
+    const cluster = findTextCluster(current.scene, target.id, current.editor.clusters);
+    if (!cluster || !cluster.editable) return;
+    const memberTexts = distributeClusterText(cluster, nextText, caretOffset);
+    const layout = clusterLayout(current.scene, cluster, current.editor);
+    const editor = saveClusterLayout(current.editor, cluster, layout);
+    const scene = reflowTextCluster(current.scene, cluster, memberTexts, layout);
+    const nextCluster = findTextCluster(scene, target.id, editor.clusters);
+    const nextEditor = nextCluster ? saveClusterLayout(editor, nextCluster, layout) : editor;
+    setPage({ ...current, scene, editor: nextEditor });
+  }
+
+  function updateClusterStyle(target: EditTarget, change: Partial<TextStyle>) {
+    const current = pageRef.current;
+    if (!current) return;
+    if (target.kind === 'node') {
+      updateText(target.id, { style: change });
+      return;
+    }
+    const cluster = findTextCluster(current.scene, target.id, current.editor.clusters);
+    if (!cluster || !cluster.editable) return;
+    const memberTexts = Object.fromEntries(cluster.members.map((member) => [member.nodeId, member.text]));
+    const layout = clusterLayout(current.scene, cluster, current.editor);
+    const editor = saveClusterLayout(current.editor, cluster, layout);
+    const scene = reflowTextCluster(current.scene, cluster, memberTexts, layout, change);
+    const nextCluster = findTextCluster(scene, target.id, editor.clusters);
+    const nextEditor = nextCluster ? saveClusterLayout(editor, nextCluster, layout) : editor;
+    setPage({ ...current, scene, editor: nextEditor });
   }
 
   function updateText(nodeId: string, change: { sourceText?: string; align?: TextAlign; style?: Partial<TextStyle> }) {
@@ -317,11 +373,36 @@ export function WorkEditor({ workId }: { workId: string }) {
   }
 
   function updateAlignment(align: TextAlign) {
-    if (selected?.textNodeId) updateText(selected.textNodeId, { align });
+    if (!selected?.textNodeId || !page) return;
+    if (selected.memberNodeIds.length > 1) {
+      const cluster = findTextCluster(page.scene, selected.clusterId, page.editor.clusters);
+      if (cluster?.editable) {
+        const layout = { ...clusterLayout(page.scene, cluster, page.editor), align };
+        const editor = saveClusterLayout(page.editor, cluster, layout);
+        const memberTexts = Object.fromEntries(cluster.members.map((member) => [member.nodeId, member.text]));
+        const scene = reflowTextCluster(page.scene, cluster, memberTexts, layout);
+        const nextCluster = findTextCluster(scene, cluster.id, editor.clusters);
+        setPage({
+          ...page,
+          scene,
+          editor: nextCluster ? saveClusterLayout(editor, nextCluster, layout) : editor,
+        });
+        return;
+      }
+      updateText(selected.textNodeId, { align });
+      return;
+    }
+    updateText(selected.textNodeId, { align });
   }
 
   function updateStyle(style: Partial<TextStyle>) {
-    if (selected?.textNodeId) updateText(selected.textNodeId, { style });
+    if (selected?.textNodeId) {
+      const cluster = selected.memberNodeIds.length > 1 && page
+        ? findTextCluster(page.scene, selected.clusterId, page.editor.clusters)
+        : null;
+      if (cluster?.editable) updateClusterStyle({ kind: 'cluster', id: selected.clusterId }, style);
+      else updateText(selected.textNodeId, { style });
+    }
   }
 
   async function selectPage(pageId: string) {
@@ -338,9 +419,14 @@ export function WorkEditor({ workId }: { workId: string }) {
   }
 
   const exportActive = !!exportRecord && ['PREPARING', 'QUEUED', 'RUNNING'].includes(exportRecord.status);
-  const selectedStyle = page && selected?.textNodeId ? selectedTextStyle(page.scene, selected.textNodeId) : null;
+  const selectedCluster = page && selected?.memberNodeIds.length
+    ? findTextCluster(page.scene, selected.clusterId, page.editor.clusters)
+    : null;
+  const selectedStyle = (selectedCluster?.editable ? selectedCluster.members[0]?.style : null) ||
+    (page && selected?.textNodeId ? selectedTextStyle(page.scene, selected.textNodeId) : null);
   const selectedNode = page?.scene.nodes.find((item): item is TextNode => item.id === selected?.textNodeId && item.kind === 'text');
-  const selectedAlign = page && selectedNode ? textLayout(page.scene, selectedNode, page.editor).align : 'left';
+  const selectedAlign = page && selectedCluster?.editable ? clusterLayout(page.scene, selectedCluster, page.editor).align
+    : page && selectedNode ? textLayout(page.scene, selectedNode, page.editor).align : 'left';
 
   if (loading) return <main className="work-editor-loading"><LoaderCircle className="spin" size={20} />正在打开作品</main>;
   if (!work) return <main className="work-editor-loading" role="alert">{error || '作品不存在'} <a href="/">返回</a></main>;
@@ -387,12 +473,12 @@ export function WorkEditor({ workId }: { workId: string }) {
               scene={page.scene}
               editor={page.editor}
               selected={selected}
-              editingNodeId={editingNodeId}
+              editingTarget={editingTarget}
               onSelect={setSelected}
-              onEditStart={setEditingNodeId}
-              onEditEnd={() => setEditingNodeId(null)}
+              onEditStart={setEditingTarget}
+              onEditEnd={() => setEditingTarget(null)}
               onMove={moveSelection}
-              onTextChange={(nodeId, sourceText) => updateText(nodeId, { sourceText })}
+              onTextChange={updateCluster}
             />
           ) : <div className="work-page-placeholder"><LoaderCircle className="spin" size={20} /></div>}
           {page?.scene.diagnostics.length ? <div className="work-page-diagnostics">{page.scene.diagnostics.length} 项渲染提示</div> : null}

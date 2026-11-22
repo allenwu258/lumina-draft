@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { writeFile, readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import { textTarget, type SceneIR, type Rect, type TextAlign, type WorkTextLayout } from "@lumina/scene-core";
+import { deriveTextClusters, textTarget, type SceneIR, type Rect, type TextAlign, type WorkTextLayout } from "@lumina/scene-core";
 import {
   planPptxPage,
   inch,
@@ -23,7 +23,11 @@ export type ExportInput = {
   inputHash: string;
   pages: {
     scene: SceneIR;
-    editor?: { text?: Record<string, Partial<WorkTextLayout>> };
+    editor?: {
+      version?: number;
+      text?: Record<string, Partial<WorkTextLayout>>;
+      clusters?: Record<string, { memberNodeIds: string[]; layout?: WorkTextLayout }>;
+    };
     assets: Record<string, string>;
     sceneId: string;
   }[];
@@ -35,6 +39,7 @@ const geometry = (r: Rect) => ({
   h: inch(Math.max(r.height, 0.05)),
 });
 type NativeTextElement = Extract<Element, { kind: "text" }>;
+type ClusterTextElement = NativeTextElement & { tabBefore?: boolean };
 
 function mergeableTextGroup(
   elements: Element[],
@@ -160,6 +165,8 @@ async function writePptxWithPage(
       nativeTexts: string[];
       nativeTextBoxes: {
         nodeId: string;
+        clusterId?: string;
+        memberNodeIds?: string[];
         text: string;
         paragraphCount: number;
         softBreakCount: number;
@@ -168,6 +175,7 @@ async function writePptxWithPage(
         nodeId: string;
         fragmentKey: string;
         text: string;
+        tabBefore?: boolean;
         baseline: number;
         requestedFontFamily: string;
         fontFamily: string;
@@ -290,12 +298,13 @@ async function writePptxWithPage(
           : undefined,
         lang: "zh-CN",
       });
-      const recordNativeText = (e: NativeTextElement) => {
-        nativeTexts.push(e.text);
+      const recordNativeText = (e: ClusterTextElement) => {
+        nativeTexts.push(`${e.tabBefore ? "\t" : ""}${e.text}`);
         nativeFragments.push({
           nodeId: e.nodeId,
           fragmentKey: e.fragmentKey,
           text: e.text,
+          ...(e.tabBefore ? { tabBefore: true } : {}),
           baseline: e.baseline,
           requestedFontFamily: e.style.fontFamily,
           fontFamily: e.font.family,
@@ -327,10 +336,17 @@ async function writePptxWithPage(
             uses: 1,
           });
       };
-      const writeNativeText = (elements: NativeTextElement[], wholeBox: boolean) => {
+      const writeNativeText = (
+        elements: ClusterTextElement[],
+        wholeBox: boolean,
+        layoutOverride?: Partial<WorkTextLayout>,
+        objectName?: string,
+        clusterId?: string,
+        memberNodeIds?: string[],
+      ) => {
         const first = elements[0];
         const node = textNodes.get(first.nodeId);
-        const layout = wholeBox ? page.editor?.text?.[first.nodeId] : undefined;
+        const layout = wholeBox ? layoutOverride || page.editor?.text?.[first.nodeId] : undefined;
         const alignment = layout?.align || "left";
         const lines = [...new Set(elements.map((element) => element.lineIndex))];
         const merged = lines.length > 1;
@@ -374,7 +390,7 @@ async function writePptxWithPage(
           ...(lineStep === undefined
             ? { lineSpacingMultiple: 1 }
             : { lineSpacing: point(lineStep) }),
-          objectName: `text:${first.nodeId}`,
+          objectName: `text:${objectName || first.nodeId}`,
         };
         if (elements.length > 1) {
           let previousLine = first.lineIndex;
@@ -383,9 +399,12 @@ async function writePptxWithPage(
               const softBreakBefore = element.lineIndex !== previousLine;
               previousLine = element.lineIndex;
               return {
-                text: element.text,
+                text: `${element.tabBefore ? "\t" : ""}${element.text}`,
                 options: {
                   ...textStyleOptions(element),
+                  ...(element.tabBefore ? {
+                    tabStops: [{ position: inch(Math.max(0, element.frame.x - frame.x)) }],
+                  } : {}),
                   ...(softBreakBefore ? { softBreakBefore: true } : {}),
                 },
               };
@@ -394,13 +413,69 @@ async function writePptxWithPage(
           );
         } else slide.addText(first.text, options);
         nativeTextBoxes.push({
-          nodeId: first.nodeId,
-          text: elements.map((element) => element.text).join(""),
+          nodeId: clusterId || first.nodeId,
+          ...(clusterId ? { clusterId, memberNodeIds } : {}),
+          text: elements.map((element) => `${element.tabBefore ? "\t" : ""}${element.text}`).join(""),
           paragraphCount: 1,
           softBreakCount: merged ? lines.length - 1 : 0,
         });
         elements.forEach(recordNativeText);
       };
+      const clusterExports = new Map<number, {
+        clusterId: string;
+        memberNodeIds: string[];
+        endIndex: number;
+        elements: ClusterTextElement[];
+        layout: WorkTextLayout;
+      }>();
+      for (const cluster of deriveTextClusters(page.scene, page.editor?.clusters)) {
+        if (cluster.memberNodeIds.length < 2) continue;
+        if (cluster.memberNodeIds.some((nodeId) =>
+          textNodes.get(nodeId)?.text.paragraphs.length !== 1,
+        )) continue;
+        const memberIds = new Set(cluster.memberNodeIds);
+        const indices = plan.elements.flatMap((element, elementIndex) =>
+          element.kind === "text" && memberIds.has(element.nodeId) ? [elementIndex] : [],
+        );
+        if (!indices.length || cluster.memberNodeIds.some((nodeId) => nodesWithRasterText.has(nodeId))) continue;
+        const represented = new Set(indices.map((index) => (plan.elements[index] as NativeTextElement).nodeId));
+        if (cluster.members.some((member) => member.text && !represented.has(member.nodeId))) continue;
+        const firstIndex = indices[0];
+        const lastIndex = indices.at(-1)!;
+        if (indices.length !== lastIndex - firstIndex + 1 || plan.elements.slice(firstIndex, lastIndex + 1)
+          .some((element) => element.kind !== "text" || !memberIds.has(element.nodeId))) continue;
+
+        const elements = indices.map((index) => plan.elements[index] as NativeTextElement);
+        const rows = elements.map((element) => element.baseline).sort((left, right) => left - right)
+          .reduce<number[]>((values, baseline) => {
+            if (!values.some((value) => Math.abs(value - baseline) < 1)) values.push(baseline);
+            return values;
+          }, []);
+        const layout = page.editor?.clusters?.[cluster.id]?.layout || {
+          align: "left" as const,
+          box: cluster.layoutFrame,
+          baseline: rows[0] ?? cluster.layoutFrame.y,
+          lineHeight: rows.length > 1 ? rows[1] - rows[0] : 0,
+          firstLineIndent: 0,
+        };
+        const cursorByRow = new Map<number, number>();
+        const exportElements = [...elements]
+          .sort((left, right) => left.baseline - right.baseline || left.frame.x - right.frame.x)
+          .map((element) => {
+            const row = rows.findIndex((baseline) => Math.abs(baseline - element.baseline) < 1);
+            const cursor = cursorByRow.get(row) ?? layout.box.x;
+            const tabBefore = element.frame.x > cursor + 1;
+            cursorByRow.set(row, Math.max(cursor, element.frame.x + element.frame.width));
+            return { ...element, lineIndex: row, tabBefore };
+          });
+        clusterExports.set(firstIndex, {
+          clusterId: cluster.id,
+          memberNodeIds: cluster.memberNodeIds,
+          endIndex: lastIndex,
+          elements: exportElements,
+          layout: { ...layout, align: "left" },
+        });
+      }
       let ri = 0;
       for (
         let elementIndex = 0;
@@ -450,6 +525,19 @@ async function writePptxWithPage(
           continue;
         }
         if (e.kind === "text") {
+          const cluster = clusterExports.get(elementIndex);
+          if (cluster) {
+            writeNativeText(
+              cluster.elements,
+              true,
+              cluster.layout,
+              cluster.clusterId,
+              cluster.clusterId,
+              cluster.memberNodeIds,
+            );
+            elementIndex = cluster.endIndex;
+            continue;
+          }
           const node = textNodes.get(e.nodeId);
           const layout = page.editor?.text?.[e.nodeId];
           const group = mergeableTextGroup(

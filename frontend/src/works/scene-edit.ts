@@ -7,21 +7,37 @@ import type {
   TextAlign,
   WorkTextLayout,
 } from '@lumina/scene-core';
+import { editableNodeText, textClusterMap, type TextCluster, type TextClusterRange } from './text-cluster';
 
 export type { TextAlign };
 type TextLayoutEntry = { align: TextAlign } & Partial<Omit<WorkTextLayout, 'align'>>;
+export type ClusterLayoutEntry = { memberNodeIds: string[]; layout: WorkTextLayout };
 export type WorkEditorState = {
-  version: 1;
+  version: 2;
   text: Record<string, TextLayoutEntry>;
+  clusters: Record<string, ClusterLayoutEntry>;
 };
 export type SelectionTarget = {
   nodeId: string;
   selectionRootId: string;
   textNodeId: string | null;
+  clusterId: string;
+  memberNodeIds: string[];
   locked: boolean;
 };
+export type EditTarget = { kind: 'node' | 'cluster'; id: string };
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const union = (left: Rect, right: Rect): Rect => {
+  const x = Math.min(left.x, right.x);
+  const y = Math.min(left.y, right.y);
+  return {
+    x,
+    y,
+    width: Math.max(left.x + left.width, right.x + right.width) - x,
+    height: Math.max(left.y + left.height, right.y + right.height) - y,
+  };
+};
 
 export function normalizeEditor(value: unknown): WorkEditorState {
   const source = value && typeof value === 'object' ? value as Partial<WorkEditorState> : {};
@@ -30,7 +46,15 @@ export function normalizeEditor(value: unknown): WorkEditorState {
     if (item?.align === 'left' || item?.align === 'center' || item?.align === 'right')
       text[nodeId] = item;
   }
-  return { version: 1, text };
+  const clusters: WorkEditorState['clusters'] = {};
+  for (const [id, item] of Object.entries(source.clusters || {})) {
+    const layout = item?.layout;
+    if (!Array.isArray(item?.memberNodeIds) || item.memberNodeIds.length < 2 ||
+      !layout || !['left', 'center', 'right'].includes(layout.align) || !layout.box ||
+      !Number.isFinite(layout.baseline) || !Number.isFinite(layout.lineHeight) || layout.lineHeight <= 0) continue;
+    clusters[id] = { memberNodeIds: [...item.memberNodeIds], layout };
+  }
+  return { version: 2, text, clusters };
 }
 
 function nodeMap(scene: SceneIR) {
@@ -63,8 +87,9 @@ function textContains(node: TextNode, x: number, y: number, padding: number) {
   ) || contains(node.frame, x, y, padding);
 }
 
-export function createHitTest(scene: SceneIR) {
+export function createHitTest(scene: SceneIR, editor?: WorkEditorState) {
   const nodes = nodeMap(scene);
+  const clusters = textClusterMap(scene, editor?.clusters);
   const root = rootId(scene);
   const entries = drawEntries(scene);
   const groupContents = new Map<string, string[]>();
@@ -89,6 +114,7 @@ export function createHitTest(scene: SceneIR) {
     if (groups.some((group) => group.opacity === 0)) return [];
     const parentId = ancestors.at(-1);
     const owner = nodes.get(node.kind === 'text' ? node.text.ownerId : parentId || '');
+    const cluster = node.kind === 'text' ? clusters.get(node.id) : undefined;
     const contents = owner && groupContents.get(owner.id);
     const textId = contents?.length === 1 ? contents[0] : undefined;
     const grouped = owner?.kind === 'group' && owner.id !== root &&
@@ -96,8 +122,10 @@ export function createHitTest(scene: SceneIR) {
       (node.kind === 'text' || (node.kind === 'shape' && owner.sourcePath === node.sourcePath));
     const target: SelectionTarget = {
       nodeId,
-      selectionRootId: grouped ? owner.id : nodeId,
+      selectionRootId: cluster && cluster.memberNodeIds.length > 1 ? cluster.id : grouped ? owner.id : nodeId,
       textNodeId: grouped ? textId : node.kind === 'text' ? nodeId : null,
+      clusterId: cluster?.id || nodeId,
+      memberNodeIds: cluster?.memberNodeIds || [],
       locked: node.kind === 'image' && lockedAssets.has(node.assetId),
     };
     return [{ node, target, groups }];
@@ -124,6 +152,10 @@ export function hitsSelectionEdge(frame: Rect, x: number, y: number, tolerance: 
 }
 
 export function selectionBounds(scene: SceneIR, target: SelectionTarget, editor: WorkEditorState): Rect | null {
+  if (target.memberNodeIds.length > 1) {
+    const cluster = textClusterMap(scene, editor.clusters).get(target.nodeId);
+    if (cluster?.id === target.clusterId) return cluster.frame;
+  }
   const node = scene.nodes.find((item) => item.id === target.selectionRootId) ||
     scene.nodes.find((item) => item.id === target.nodeId);
   if (!node) return null;
@@ -185,6 +217,28 @@ export function translateScene(scene: SceneIR, root: string, dx: number, dy: num
   return { ...scene, nodes };
 }
 
+export function translateSceneNodes(scene: SceneIR, nodeIds: string[], dx: number, dy: number): SceneIR {
+  if ((!dx && !dy) || !nodeIds.length) return scene;
+  const ids = new Set(nodeIds);
+  const nodes = scene.nodes.map((node) => {
+    if (!ids.has(node.id)) return node;
+    const frame = moveRect(node.frame, dx, dy);
+    if (node.kind !== 'text') return { ...node, frame };
+    const lines = node.text.lines.map((line) => ({
+      ...line,
+      frame: moveRect(line.frame, dx, dy),
+      baseline: line.baseline + dy,
+      fragments: line.fragments.map((fragment) => ({
+        ...fragment,
+        frame: moveRect(fragment.frame, dx, dy),
+        baseline: fragment.baseline + dy,
+      })),
+    }));
+    return { ...node, frame, text: { ...node.text, lines } };
+  });
+  return { ...scene, nodes };
+}
+
 function fontString(style: TextStyle) {
   return `${style.fontStyle} ${style.fontWeight} ${style.fontSize}px ${style.fontFamily}`;
 }
@@ -199,8 +253,9 @@ function firstStyle(node: TextNode): TextStyle {
 type TextFragment = TextNode['text']['lines'][number]['fragments'][number];
 type EditableFragment = { fragment: TextFragment; offset: number };
 
-function lineBreakCount(value: string) {
-  return value.match(/\r\n|\r|\n/g)?.length || 0;
+function editableGap(value: string) {
+  const breaks = value.match(/\r\n|\r|\n/g);
+  return breaks?.join('') || (value.trim() ? ' ' : '');
 }
 
 function editableFragments(node: TextNode): EditableFragment[] {
@@ -210,7 +265,7 @@ function editableFragments(node: TextNode): EditableFragment[] {
   for (const line of node.text.lines) {
     for (const fragment of line.fragments) {
       if (previousEnd !== null) {
-        offset += lineBreakCount(node.text.sourceText.slice(previousEnd, fragment.sourceStart));
+        offset += editableGap(node.text.sourceText.slice(previousEnd, fragment.sourceStart)).length;
       }
       fragments.push({ fragment, offset });
       offset += fragment.displayText.length;
@@ -227,18 +282,43 @@ function firstLineIndent(node: TextNode, box: Rect, align: TextAlign) {
 }
 
 export function editableText(node: TextNode): string {
-  const fragments = editableFragments(node);
-  if (!fragments.length) return node.text.sourceText;
-  let text = '';
-  for (const [index, { fragment }] of fragments.entries()) {
-    if (index) {
-      const previous = fragments[index - 1].fragment;
-      const gap = node.text.sourceText.slice(previous.sourceEnd, fragment.sourceStart);
-      text += '\n'.repeat(lineBreakCount(gap));
-    }
-    text += fragment.displayText;
-  }
-  return text;
+  return editableNodeText(node);
+}
+
+export function distributeClusterText(
+  cluster: TextCluster,
+  nextText: string,
+  caretOffset: number,
+) {
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const oldSegments = [...segmenter.segment(cluster.text)];
+  const nextSegments = [...segmenter.segment(nextText)];
+  let prefixCount = 0;
+  while (prefixCount < oldSegments.length && prefixCount < nextSegments.length &&
+    oldSegments[prefixCount].segment === nextSegments[prefixCount].segment) prefixCount++;
+  let suffixCount = 0;
+  while (suffixCount < oldSegments.length - prefixCount && suffixCount < nextSegments.length - prefixCount &&
+    oldSegments[oldSegments.length - 1 - suffixCount].segment === nextSegments[nextSegments.length - 1 - suffixCount].segment) suffixCount++;
+  const start = prefixCount < oldSegments.length ? oldSegments[prefixCount].index : cluster.text.length;
+  const oldEnd = suffixCount
+    ? oldSegments[oldSegments.length - suffixCount].index
+    : cluster.text.length;
+  const newEnd = suffixCount
+    ? nextSegments[nextSegments.length - suffixCount].index
+    : nextText.length;
+  const inserted = nextText.slice(prefixCount < nextSegments.length ? nextSegments[prefixCount].index : nextText.length, newEnd);
+  const insertionOffset = Math.min(start, Math.max(0, caretOffset - inserted.length));
+  let destination = cluster.ranges.findIndex((range) => insertionOffset >= range.start && insertionOffset < range.end);
+  if (destination < 0) destination = cluster.ranges.findIndex((range) => range.start >= insertionOffset);
+  if (destination < 0) destination = Math.max(0, cluster.ranges.length - 1);
+
+  return Object.fromEntries(cluster.ranges.map((range, index) => {
+    const memberText = cluster.members[index].text;
+    const localStart = Math.max(0, Math.min(memberText.length, start - range.start));
+    const localEnd = Math.max(localStart, Math.min(memberText.length, oldEnd - range.start));
+    return [range.nodeId,
+      memberText.slice(0, localStart) + (index === destination ? inserted : '') + memberText.slice(localEnd)];
+  })) as Record<string, string>;
 }
 
 export function textOffsetAtPoint(node: TextNode, x: number, y: number): number {
@@ -283,6 +363,26 @@ export function textOffsetAtPoint(node: TextNode, x: number, y: number): number 
   return nearest.offset + text.length;
 }
 
+export function clusterTextOffsetAtPoint(scene: SceneIR, cluster: TextCluster, x: number, y: number) {
+  const nodes = new Map(scene.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
+  let nearest: { node: TextNode; range: TextClusterRange; distance: number } | null = null;
+  for (const memberRange of cluster.ranges) {
+    const node = nodes.get(memberRange.nodeId);
+    if (!node) continue;
+    for (const line of node.text.lines) {
+      for (const fragment of line.fragments) {
+        const dx = Math.max(fragment.frame.x - x, x - fragment.frame.x - fragment.frame.width, 0);
+        const dy = Math.max(line.frame.y - y, y - line.frame.y - line.frame.height, 0);
+        const distance = dx * dx + dy * dy;
+        if (!nearest || distance < nearest.distance) nearest = { node, range: memberRange, distance };
+      }
+    }
+  }
+  return nearest
+    ? nearest.range.start + textOffsetAtPoint(nearest.node, x, y)
+    : cluster.text.length;
+}
+
 export function textLayout(scene: SceneIR, node: TextNode, editor: WorkEditorState): WorkTextLayout {
   const saved = editor.text[node.id];
   if (saved?.box && saved.baseline !== undefined && saved.lineHeight) {
@@ -325,6 +425,53 @@ export function textLayout(scene: SceneIR, node: TextNode, editor: WorkEditorSta
   };
 }
 
+function defaultClusterLayout(scene: SceneIR, cluster: TextCluster): WorkTextLayout {
+  const nodes = new Map(scene.nodes.filter((item): item is TextNode => item.kind === 'text').map((item) => [item.id, item]));
+  const lines = cluster.memberNodeIds.flatMap((id) => nodes.get(id)?.text.lines || [])
+    .filter((line) => line.fragments.length > 0)
+    .sort((left, right) => left.baseline - right.baseline);
+  const baselines = lines.reduce<number[]>((values, line) => {
+    if (!values.some((baseline) => Math.abs(baseline - line.baseline) < 1)) values.push(line.baseline);
+    return values;
+  }, []);
+  const styles = cluster.members.map((member) => member.style).filter((style): style is TextStyle => !!style);
+  const style = styles[0] || {
+    fontFamily: 'Arial', fontSize: 24, fontWeight: '400', fontStyle: 'normal',
+    color: '#000000', letterSpacing: 0, decoration: 'none',
+  };
+  const lineHeight = baselines.length > 1 ? baselines[1] - baselines[0] : style.fontSize * 1.35;
+  const firstLine = lines.find((line) => line.fragments.length > 0);
+  return {
+    align: 'left',
+    box: { ...cluster.layoutFrame },
+    baseline: baselines[0] ?? cluster.layoutFrame.y + style.fontSize,
+    lineHeight: lineHeight > 0 ? lineHeight : style.fontSize * 1.25,
+    firstLineIndent: firstLine ? Math.max(0, firstLine.fragments[0].frame.x - cluster.layoutFrame.x) : 0,
+  };
+}
+
+export function clusterLayout(
+  scene: SceneIR,
+  cluster: TextCluster,
+  editor: WorkEditorState,
+): WorkTextLayout {
+  return editor.clusters[cluster.id]?.layout || defaultClusterLayout(scene, cluster);
+}
+
+export function saveClusterLayout(
+  editor: WorkEditorState,
+  cluster: TextCluster,
+  layout: WorkTextLayout,
+): WorkEditorState {
+  return {
+    ...editor,
+    clusters: {
+      ...editor.clusters,
+      [cluster.id]: { memberNodeIds: [...cluster.memberNodeIds], layout: { ...layout, box: { ...layout.box } } },
+    },
+  };
+}
+
 export function translateTextLayouts(editor: WorkEditorState, before: SceneIR, after: SceneIR): WorkEditorState {
   const oldNodes = nodeMap(before);
   const text = { ...editor.text };
@@ -336,7 +483,27 @@ export function translateTextLayouts(editor: WorkEditorState, before: SceneIR, a
     const dy = node.frame.y - previous.frame.y;
     if (dx || dy) text[node.id] = { ...entry, box: moveRect(entry.box, dx, dy), baseline: entry.baseline + dy };
   }
-  return { ...editor, text };
+  const clusters = { ...editor.clusters };
+  for (const [id, entry] of Object.entries(clusters)) {
+    const previous = oldNodes.get(entry.memberNodeIds[0]);
+    const moved = after.nodes.find((node) => node.id === entry.memberNodeIds[0]);
+    if (!previous || !moved) continue;
+    const dx = moved.frame.x - previous.frame.x;
+    const dy = moved.frame.y - previous.frame.y;
+    if (!dx && !dy) continue;
+    const movedTogether = entry.memberNodeIds.every((nodeId) => {
+      const beforeNode = oldNodes.get(nodeId);
+      const afterNode = after.nodes.find((node) => node.id === nodeId);
+      return beforeNode && afterNode &&
+        Math.abs(afterNode.frame.x - beforeNode.frame.x - dx) < 0.01 &&
+        Math.abs(afterNode.frame.y - beforeNode.frame.y - dy) < 0.01;
+    });
+    if (movedTogether) clusters[id] = {
+      ...entry,
+      layout: { ...entry.layout, box: moveRect(entry.layout.box, dx, dy), baseline: entry.layout.baseline + dy },
+    };
+  }
+  return { ...editor, text, clusters };
 }
 
 export function inputTypography(style: TextStyle, layout: WorkTextLayout) {
@@ -460,6 +627,183 @@ export function reflowTextNode(
       details: { lineCount: lines.length, boxHeight: box.height },
     });
   }
+  return result;
+}
+
+export function reflowTextCluster(
+  scene: SceneIR,
+  cluster: TextCluster,
+  memberTexts: Record<string, string>,
+  layout: WorkTextLayout,
+  styleOverride?: Partial<TextStyle>,
+): SceneIR {
+  const result = clone(scene);
+  const nodes = new Map(result.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
+  const members = cluster.members.map((member) => {
+    const node = nodes.get(member.nodeId);
+    if (!node) return null;
+    const sourceText = memberTexts[member.nodeId] ?? member.text;
+    const style = { ...firstStyle(node), ...styleOverride };
+    const span = document.createElement('span');
+    Object.assign(span.style, {
+      fontFamily: style.fontFamily,
+      fontSize: `${style.fontSize}px`,
+      fontWeight: style.fontWeight,
+      fontStyle: style.fontStyle,
+      letterSpacing: `${style.letterSpacing}px`,
+      textDecoration: style.decoration,
+      color: style.color,
+      marginLeft: member.gapBefore ? `${member.gapBefore}px` : '0',
+      whiteSpace: 'pre-wrap',
+    });
+    const textNode = document.createTextNode(sourceText);
+    span.append(textNode);
+    return { member, node, sourceText, style, span, textNode };
+  }).filter((entry): entry is NonNullable<typeof entry> => !!entry);
+  if (members.length !== cluster.memberNodeIds.length) return scene;
+
+  const rootStyle = members[0].style;
+  const mirror = document.createElement('div');
+  Object.assign(mirror.style, inputTypography(rootStyle, layout), {
+    position: 'fixed',
+    top: '0',
+    left: '-10000px',
+    visibility: 'hidden',
+    display: 'block',
+    width: `${layout.box.width}px`,
+    minHeight: '0',
+    margin: '0',
+    border: '0',
+    padding: '0',
+    boxSizing: 'content-box',
+  });
+  members.forEach((entry) => mirror.append(entry.span));
+  document.body.append(mirror);
+
+  type MeasuredFragment = { nodeId: string; start: number; end: number; displayText: string; frame: Rect; measuredWidth: number; baseline: number; runId: string };
+  type LineBand = { top: number; fragments: MeasuredFragment[] };
+  const bands: LineBand[] = [];
+  const measure = document.createElement('canvas').getContext('2d')!;
+  const range = document.createRange();
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const overlayTop = inputTop(rootStyle, layout);
+  try {
+    const origin = mirror.getBoundingClientRect();
+    for (const entry of members) {
+      measure.font = fontString(entry.style);
+      measure.letterSpacing = `${entry.style.letterSpacing}px`;
+      for (const { segment, index } of segmenter.segment(entry.sourceText)) {
+        if (segment === '\n' || segment === '\r') continue;
+        range.setStart(entry.textNode, index);
+        range.setEnd(entry.textNode, index + segment.length);
+        const rect = range.getBoundingClientRect();
+        if (rect.width <= 0) continue;
+        const tolerance = Math.max(2, entry.style.fontSize * 0.2);
+        let band = bands.find((item) => Math.abs(item.top - rect.top) <= tolerance);
+        if (!band) {
+          band = { top: rect.top, fragments: [] };
+          bands.push(band);
+        }
+        const frame = {
+          x: round(layout.box.x + rect.left - origin.left),
+          y: round(overlayTop + rect.top - origin.top),
+          width: round(rect.width),
+          height: round(rect.height),
+        };
+        const previous = band.fragments.at(-1);
+        if (previous?.nodeId === entry.node.id && previous.end === index) {
+          previous.end = index + segment.length;
+          previous.displayText += segment;
+          previous.frame = {
+            ...previous.frame,
+            width: round(frame.x + frame.width - previous.frame.x),
+            height: Math.max(previous.frame.height, frame.height),
+          };
+          previous.measuredWidth = round(previous.measuredWidth + measure.measureText(segment).width);
+        } else {
+          band.fragments.push({
+            nodeId: entry.node.id,
+            start: index,
+            end: index + segment.length,
+            displayText: segment,
+            frame,
+            measuredWidth: round(measure.measureText(segment).width),
+            baseline: 0,
+            runId: `${entry.node.id}_layout_run`,
+          });
+        }
+      }
+    }
+  } finally {
+    mirror.remove();
+  }
+
+  bands.sort((left, right) => left.top - right.top);
+  const firstTop = bands[0]?.top ?? 0;
+  const rowOf = (band: LineBand) => Math.max(0, Math.round((band.top - firstTop) / layout.lineHeight));
+  const lineByNode = new Map<string, TextNode['text']['lines']>();
+  let overflow = false;
+  for (const entry of members) {
+    const nodeLines: TextNode['text']['lines'] = [];
+    for (const band of bands) {
+      const fragments = band.fragments.filter((fragment) => fragment.nodeId === entry.node.id);
+      if (!fragments.length) continue;
+      const row = rowOf(band);
+      const baseline = round(layout.baseline + row * layout.lineHeight);
+      const lineFragments = fragments.map((fragment) => {
+        fragment.baseline = baseline;
+        return {
+          runId: fragment.runId,
+          sourceStart: fragment.start,
+          sourceEnd: fragment.end,
+          displayText: fragment.displayText,
+          frame: fragment.frame,
+          baseline,
+          measuredWidth: fragment.measuredWidth,
+        };
+      });
+      const frame = lineFragments.map((fragment) => fragment.frame).reduce(union);
+      nodeLines.push({ frame, baseline, fragments: lineFragments });
+    }
+    lineByNode.set(entry.node.id, nodeLines);
+  }
+
+  for (const entry of members) {
+    const node = entry.node;
+    const lines = lineByNode.get(node.id) || [];
+    const frames = lines.map((line) => line.frame);
+    const nodeFrame = frames.length
+      ? frames.reduce(union)
+      : { x: layout.box.x, y: layout.box.y, width: 0, height: 0 };
+    const runId = `${node.id}_layout_run`;
+    node.frame = nodeFrame;
+    node.text = {
+      ownerId: node.text.ownerId,
+      sourceText: entry.sourceText,
+      paragraphs: [{ runs: [{ id: runId, sourceStart: 0, sourceEnd: entry.sourceText.length, style: entry.style }] }],
+      lines,
+    };
+    result.textInventory = result.textInventory.map((item) =>
+      item.nodeId === node.id ? { ...item, sourceText: entry.sourceText } : item,
+    );
+    result.diagnostics = result.diagnostics.filter((item) => item.nodeId !== node.id || item.code !== 'EDITOR_TEXT_OVERFLOW');
+    if (frames.length) {
+      const right = Math.max(...frames.map((frame) => frame.x + frame.width));
+      const bottom = Math.max(...frames.map((frame) => frame.y + frame.height));
+      if (right > layout.box.x + layout.box.width + 1 || bottom > layout.box.y + layout.box.height + 1) {
+        overflow = true;
+        result.diagnostics.push({
+          code: 'EDITOR_TEXT_OVERFLOW',
+          message: '文字超出文本框范围',
+          sourcePath: node.sourcePath,
+          nodeId: node.id,
+          severity: 'warning',
+          details: { lineCount: lines.length, boxHeight: layout.box.height },
+        });
+      }
+    }
+  }
+  if (overflow) result.diagnostics.sort((left, right) => left.sourcePath.localeCompare(right.sourcePath));
   return result;
 }
 

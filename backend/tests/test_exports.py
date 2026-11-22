@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import struct
 import zipfile
+import xml.etree.ElementTree as ET
 import zlib
 
 import pytest
@@ -31,6 +32,16 @@ from backend.tests.test_scenes import (
 from backend.tests.test_provider_management import managed_client  # noqa: F401
 
 RealWorker = scene_runtime.SceneWorker
+
+
+def test_native_text_run_reader_preserves_cluster_tabs():
+    xml = ET.fromstring(
+        '<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<p:txBody><a:p><a:pPr><a:tabLst><a:tab pos="914400"/></a:tabLst></a:pPr>'
+        '<a:r><a:t>权力导向</a:t></a:r><a:r><a:t>\t正文</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    assert export_service._native_text_runs(xml) == ["权力导向", "\t正文"]
 
 
 def add_outline(pid, pages):

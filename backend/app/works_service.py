@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -302,8 +303,90 @@ def save_page_tx(db, work_id: str, page_id: str, scene: dict, editor: dict, base
         raise ExportError("REVISION_CONFLICT", "作品已在其他标签页更新，请刷新后处理")
     current = stored_scene(page.scene_json, page.scene_hash)
     _editable_scene_checks(current, scene)
-    if not isinstance(editor, dict) or editor.get("version") != 1 or not isinstance(editor.get("text", {}), dict):
+    if not isinstance(editor, dict) or editor.get("version") not in {1, 2}:
         raise ExportError("EDITOR_STATE_INVALID", "编辑器状态格式无效")
+    if not isinstance(editor.get("text", {}), dict):
+        raise ExportError("EDITOR_STATE_INVALID", "文字布局状态格式无效")
+    if editor["version"] == 2:
+        clusters = editor.get("clusters", {})
+        if not isinstance(clusters, dict):
+            raise ExportError("EDITOR_STATE_INVALID", "文本组状态格式无效")
+        draw_order = {}
+        draw_owners = set()
+        draw_contexts = {}
+        current_nodes = {node["id"]: node for node in scene["nodes"]}
+        paint_stack = []
+        draw_index = 0
+        for operation in scene["paintOps"]:
+            if operation["op"] == "begin":
+                paint_stack.append(operation["nodeId"])
+            elif operation["op"] == "end":
+                paint_stack.pop()
+            else:
+                draw_order[operation["nodeId"]] = draw_index
+                draw_index += 1
+                node = current_nodes.get(operation["nodeId"])
+                if node and node["kind"] == "text":
+                    draw_owners.add((node["id"], tuple(paint_stack)))
+                    draw_contexts[node["id"]] = json.dumps(
+                        [
+                            {"opacity": group["opacity"], "clip": group["clip"]}
+                            for group_id in paint_stack
+                            if (group := current_nodes.get(group_id))
+                            and (group["opacity"] != 1 or group["clip"] is not None)
+                        ],
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+        for cluster_id, cluster in clusters.items():
+            if not isinstance(cluster_id, str) or not isinstance(cluster, dict):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组状态格式无效")
+            member_ids = cluster.get("memberNodeIds")
+            layout = cluster.get("layout")
+            if not isinstance(member_ids, list) or len(member_ids) < 2 or any(
+                not isinstance(node_id, str) for node_id in member_ids
+            ) or len(member_ids) != len(set(member_ids)):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员无效")
+            members = [current_nodes.get(node_id) for node_id in member_ids]
+            if any(not node or node.get("kind") != "text" for node in members):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组引用了不存在的文字节点")
+            owners = {node["text"]["ownerId"] for node in members}
+            if len(owners) != 1 or any(node_id not in draw_order for node_id in member_ids):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员归属无效")
+            if member_ids != sorted(member_ids, key=draw_order.__getitem__):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员顺序无效")
+            if len({draw_contexts.get(node_id) for node_id in member_ids}) != 1:
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员绘制上下文不一致")
+            owner_id = next(iter(owners))
+            if any(
+                not any(
+                    owner_id in ancestors
+                    for candidate_id, ancestors in draw_owners
+                    if candidate_id == node_id
+                )
+                for node_id, node in zip(member_ids, members)
+            ):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员容器不匹配")
+            if any(
+                draw_order[right] != draw_order[left] + 1
+                for left, right in zip(member_ids, member_ids[1:])
+            ):
+                raise ExportError("EDITOR_STATE_INVALID", "文本组成员被其他绘制项打断")
+            if cluster_id != f"text-cluster:{owner_id}:{','.join(member_ids)}":
+                raise ExportError("EDITOR_STATE_INVALID", "文本组标识与成员不匹配")
+            if not isinstance(layout, dict) or layout.get("align") not in {"left", "center", "right"}:
+                raise ExportError("EDITOR_STATE_INVALID", "文本组布局无效")
+            box = layout.get("box")
+            if not isinstance(box, dict) or any(
+                not isinstance(box.get(key), (int, float)) or not math.isfinite(box[key])
+                for key in ("x", "y", "width", "height")
+            ) or box["width"] < 0 or box["height"] < 0:
+                raise ExportError("EDITOR_STATE_INVALID", "文本组边界无效")
+            if any(
+                not isinstance(layout.get(key), (int, float)) or not math.isfinite(layout[key])
+                for key in ("baseline", "lineHeight", "firstLineIndent")
+            ) or layout["lineHeight"] <= 0:
+                raise ExportError("EDITOR_STATE_INVALID", "文本组行布局无效")
     scene_json = canonical(scene)
     page.scene_json = scene_json
     page.scene_hash = digest(scene_json)

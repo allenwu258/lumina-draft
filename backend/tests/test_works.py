@@ -1,4 +1,5 @@
 import json
+import copy
 import shutil
 
 import pytest
@@ -154,6 +155,144 @@ def test_work_page_save_persists_scene_editor_state_and_checks_revision(
         json={"base_revision": 2, "scene": invalid, "editor": editor},
     )
     assert rejected.status_code == 409
+
+
+def test_work_page_v2_cluster_state_checks_member_identity_and_order(
+    export_queue, monkeypatch, tmp_path
+):
+    client, _, _ = export_queue
+    monkeypatch.setattr(works_service, "OBJECT_ROOT", tmp_path / "objects")
+    monkeypatch.setattr(works_service, "SCENE_ROOT", scene_service.SCENE_ROOT)
+    presentation_id, _, pages = seed_pages(1)
+    add_outline(presentation_id, pages)
+    save_scene(pages[0])
+    work_id = prepare_work(client, presentation_id)
+    page_id = client.get(f"/api/v1/works/{work_id}").json()["pages"][0]["id"]
+    url = f"/api/v1/works/{work_id}/pages/{page_id}"
+    scene = client.get(url).json()["scene"]
+    owner_id = "cluster_owner"
+    original_id = "cluster_first"
+    original_path = "main/cluster/first"
+    style = {
+        "fontFamily": "Arial",
+        "fontSize": 24,
+        "fontWeight": "400",
+        "fontStyle": "normal",
+        "color": "#000000",
+        "letterSpacing": 0,
+        "decoration": "none",
+    }
+    original_frame = {"x": 40, "y": 50, "width": 48, "height": 24}
+    original_run = original_id + "_run"
+    scene["nodes"] = [
+        {"id": owner_id, "sourcePath": "main/cluster", "kind": "group", "tagName": "div",
+         "frame": {"x": 0, "y": 0, "width": 800, "height": 450}, "opacity": 1, "clip": None},
+        {"id": original_id, "sourcePath": original_path, "kind": "text", "frame": original_frame,
+         "text": {"ownerId": owner_id, "sourceText": "权力",
+                  "paragraphs": [{"runs": [{"id": original_run, "sourceStart": 0, "sourceEnd": 2, "style": style}]}],
+                  "lines": [{"frame": original_frame, "baseline": 68,
+                             "fragments": [{"runId": original_run, "sourceStart": 0, "sourceEnd": 2,
+                                            "displayText": "权力", "frame": original_frame,
+                                            "baseline": 68, "measuredWidth": 48}]}]}},
+    ]
+    scene["paintOps"] = [
+        {"op": "begin", "nodeId": owner_id},
+        {"op": "draw", "nodeId": original_id},
+        {"op": "end", "nodeId": owner_id},
+    ]
+    scene["textInventory"] = [{"sourcePath": original_path, "sourceText": "权力", "nodeId": original_id,
+                               "reason": None, "target": {"kind": "text", "nodeId": original_id}}]
+    original = next(node for node in scene["nodes"] if node["id"] == original_id)
+    original_line = next(line for line in original["text"]["lines"] if line["fragments"])
+    member_id = original["id"] + "_continuation"
+    source_path = original["sourcePath"] + "/continuation"
+    run_id = member_id + "_run"
+    frame = {
+        "x": original_line["frame"]["x"] + original_line["frame"]["width"],
+        "y": original_line["frame"]["y"],
+        "width": max(1, style["fontSize"]),
+        "height": original_line["frame"]["height"],
+    }
+    scene["nodes"].append({
+        "id": member_id,
+        "sourcePath": source_path,
+        "kind": "text",
+        "frame": frame,
+        "text": {
+            "ownerId": original["text"]["ownerId"],
+            "sourceText": "续",
+            "paragraphs": [{"runs": [{"id": run_id, "sourceStart": 0, "sourceEnd": 1, "style": style}]}],
+            "lines": [{
+                "frame": frame,
+                "baseline": original_line["baseline"],
+                "fragments": [{
+                    "runId": run_id,
+                    "sourceStart": 0,
+                    "sourceEnd": 1,
+                    "displayText": "续",
+                    "frame": frame,
+                    "baseline": original_line["baseline"],
+                    "measuredWidth": frame["width"],
+                }],
+            }],
+        },
+    })
+    wrapper_id = "cluster_continuation_group"
+    scene["nodes"].append({
+        "id": wrapper_id,
+        "sourcePath": original["sourcePath"] + "/continuation-wrapper",
+        "kind": "group",
+        "tagName": "span",
+        "frame": {"x": 40, "y": 50, "width": 800, "height": 24},
+        "opacity": 1,
+        "clip": None,
+    })
+    draw_index = next(index for index, operation in enumerate(scene["paintOps"])
+                      if operation["op"] == "draw" and operation["nodeId"] == original["id"])
+    scene["paintOps"][draw_index + 1:draw_index + 1] = [
+        {"op": "begin", "nodeId": wrapper_id},
+        {"op": "draw", "nodeId": member_id},
+        {"op": "end", "nodeId": wrapper_id},
+    ]
+    scene["textInventory"].append({
+        "sourcePath": source_path,
+        "sourceText": "续",
+        "nodeId": member_id,
+        "reason": None,
+        "target": {"kind": "text", "nodeId": member_id},
+    })
+    with session_scope() as db:
+        stored = db.get(WorkPage, page_id)
+        stored.scene_json = scene_service.canonical(scene)
+        stored.scene_hash = scene_service.digest(stored.scene_json)
+
+    owner_id = original["text"]["ownerId"]
+    cluster_id = f"text-cluster:{owner_id}:{original['id']},{member_id}"
+    state = {
+        "version": 2,
+        "text": {},
+        "clusters": {
+            cluster_id: {
+                "memberNodeIds": [original["id"], member_id],
+                "layout": {
+                    "align": "left",
+                    "box": {"x": 0, "y": 0, "width": 800, "height": 450},
+                    "baseline": original_line["baseline"],
+                    "lineHeight": 24,
+                    "firstLineIndent": 0,
+                },
+            },
+        },
+    }
+    saved = client.put(url, json={"base_revision": 1, "scene": scene, "editor": state})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["editor"] == state
+
+    invalid = copy.deepcopy(state)
+    invalid["clusters"][cluster_id]["memberNodeIds"] = [original["id"], original["id"]]
+    duplicate = client.put(url, json={"base_revision": 2, "scene": scene, "editor": invalid})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "EDITOR_STATE_INVALID"
 
 
 def test_work_export_freezes_the_requested_revision(export_queue, monkeypatch, tmp_path):

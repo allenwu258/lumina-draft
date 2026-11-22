@@ -258,7 +258,7 @@ def create_tx(db, presentation_id, expected_hash, retry=False, batch_id=None):
     return record
 
 
-WORK_LAYOUT_VERSION = 2
+WORK_LAYOUT_VERSION = 3
 
 
 def create_work_tx(db, work_id: str, expected_revision: int, retry=False):
@@ -575,6 +575,17 @@ def png_dimensions(raw):
     return dims
 
 
+def _native_text_runs(element):
+    text = []
+    for run in element.findall(".//a:r", NS):
+        for child in run:
+            if child.tag == f"{{{NS['a']}}}tab":
+                text.append("\t")
+            elif child.tag == f"{{{NS['a']}}}t":
+                text.append(child.text or "")
+    return text
+
+
 def verify_pptx(path: Path, report: dict, staged: dict):
     """Independent package/content checks before any successful publication."""
     if (
@@ -621,7 +632,7 @@ def verify_pptx(path: Path, report: dict, staged: dict):
             zip(staged["pages"], report["pages"]), 1
         ):
             xml = ET.fromstring(archive.read(f"ppt/slides/slide{i}.xml"))
-            text = [t.text or "" for t in xml.findall(".//a:t", NS)]
+            text = _native_text_runs(xml)
             if (
                 text != page_report["nativeTexts"]
                 or page_report["sceneId"] != page["sceneId"]
@@ -672,14 +683,17 @@ def verify_pptx(path: Path, report: dict, staged: dict):
                     for key, value in expected_fragments.items()
                     if key not in raster_fragments
                 }
-                or [r["text"] for r in native_records] != text
+                or [
+                    ("\t" if r.get("tabBefore") else "") + r["text"]
+                    for r in native_records
+                ] != text
             ):
                 raise ExportError("PPTX_VALIDATION", "Scene 显示文字未完整写入", i)
             xml_records = []
             for shape in xml.findall(".//p:sp", NS):
                 properties = shape.find("p:nvSpPr/p:cNvPr", NS)
                 name = properties.get("name", "") if properties is not None else ""
-                contents = "".join(t.text or "" for t in shape.findall(".//a:t", NS))
+                contents = "".join(_native_text_runs(shape))
                 if contents:
                     paragraphs = shape.findall("./p:txBody/a:p", NS)
                     soft_breaks = sum(

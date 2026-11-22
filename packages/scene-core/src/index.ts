@@ -4,6 +4,7 @@ import schema4 from "../contracts/scene-ir/0.4.0.schema.json" with { type: "json
 import schema5 from "../contracts/scene-ir/0.5.0.schema.json" with { type: "json" };
 import { DESIGN_SCENE_VERSION, isDesignCanvas, type SceneIR } from "./types.js";
 export * from "./types.js";
+export * from "./text-clusters.js";
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 const checks = { "0.3.0": ajv.compile(schema), "0.4.0": ajv.compile(schema4), "0.5.0": ajv.compile(schema5) };

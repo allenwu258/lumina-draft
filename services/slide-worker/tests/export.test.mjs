@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
 import { PNG } from "pngjs";
 import JSZip from "jszip";
+import { deriveTextClusters } from "@lumina/scene-core";
 import { convert, hash } from "../dist/capture.js";
 import { writePptx } from "../dist/export/writer.js";
 import { planPptxPage } from "../dist/export/plan.js";
@@ -160,6 +161,87 @@ test("saved Scene exports native text, tables and assets without HTML", async ()
       await readFile(join(output, "presentation.pptx")),
     );
     await writeFile(join(acceptance, "scene.json"), JSON.stringify(scene));
+  } finally {
+    await browser.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("shared-owner text clusters export as one native text box with positioned member runs", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "lumina-pptx-text-cluster-"));
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const html = '<!doctype html><html><body style="margin:0"><main id="ppt-page" style="position:relative;width:800px;height:450px;background:white"><p style="position:absolute;left:40px;top:40px;font:20px Arial">seed</p></main></body></html>';
+    const scene = await convert(
+      { html, htmlHash: hash(html), cssHash: hash("") },
+      { browser, outputDir: join(temp, "capture") },
+    );
+    const original = scene.nodes.find((node) => node.kind === "text");
+    assert.ok(original);
+    const style = original.text.paragraphs[0].runs[0].style;
+    const firstText = "权力导向";
+    const secondText = "正文连续编辑";
+    const firstWidth = resolveFont(style, firstText).width;
+    const secondWidth = resolveFont(style, secondText).width;
+    const baseline = original.text.lines[0].baseline;
+    const firstFrame = { ...original.frame, width: firstWidth };
+    const secondFrame = { ...original.frame, x: firstFrame.x + firstWidth + 16, width: secondWidth };
+    const makeMember = (id, sourcePath, text, frame) => {
+      const member = structuredClone(original);
+      member.id = id;
+      member.sourcePath = sourcePath;
+      member.frame = frame;
+      const runId = `${id}_run`;
+      member.text = {
+        ownerId: original.text.ownerId,
+        sourceText: text,
+        paragraphs: [{ runs: [{ id: runId, sourceStart: 0, sourceEnd: text.length, style }] }],
+        lines: [{
+          frame,
+          baseline,
+          fragments: [{ runId, sourceStart: 0, sourceEnd: text.length, displayText: text, frame, baseline, measuredWidth: frame.width }],
+        }],
+      };
+      return member;
+    };
+    const first = makeMember("cluster-first", `${original.sourcePath}/first`, firstText, firstFrame);
+    const second = makeMember("cluster-second", `${original.sourcePath}/second`, secondText, secondFrame);
+    const originalIndex = scene.nodes.findIndex((node) => node.id === original.id);
+    scene.nodes.splice(originalIndex, 1, first, second);
+    const drawIndex = scene.paintOps.findIndex((operation) => operation.op === "draw" && operation.nodeId === original.id);
+    scene.paintOps.splice(drawIndex, 1, { op: "draw", nodeId: first.id }, { op: "draw", nodeId: second.id });
+    scene.textInventory = [
+      ...scene.textInventory.filter((item) => item.nodeId !== original.id),
+      { sourcePath: first.sourcePath, sourceText: firstText, nodeId: first.id, reason: null, target: { kind: "text", nodeId: first.id } },
+      { sourcePath: second.sourcePath, sourceText: secondText, nodeId: second.id, reason: null, target: { kind: "text", nodeId: second.id } },
+    ];
+
+    const [cluster] = deriveTextClusters(scene).filter((item) => item.memberNodeIds.length > 1);
+    assert.ok(cluster);
+    assert.deepEqual(cluster.memberNodeIds, [first.id, second.id]);
+    assert.equal(cluster.members[1].gapBefore, 16);
+
+    const output = join(temp, "out");
+    await mkdir(output);
+    const report = await writePptx({
+      title: "Cluster export",
+      inputHash: "e".repeat(64),
+      pages: [{ scene, sceneId: "cluster", assets: {} }],
+    }, output, resolve, browser);
+    const boxes = report.pages[0].nativeTextBoxes.filter((box) => box.clusterId === cluster.id);
+    assert.equal(boxes.length, 1);
+    assert.deepEqual(boxes[0].memberNodeIds, cluster.memberNodeIds);
+    assert.equal(boxes[0].text, `${firstText}\t${secondText}`);
+    assert.deepEqual(report.pages[0].nativeTexts, [firstText, `\t${secondText}`]);
+
+    const pptx = await JSZip.loadAsync(await readFile(join(output, "presentation.pptx")));
+    const xml = await pptx.file("ppt/slides/slide1.xml").async("string");
+    const clusterShapes = [...xml.matchAll(/<p:sp\b[\s\S]*?<\/p:sp>/g)]
+      .map((match) => match[0])
+      .filter((shape) => shape.includes(`name="text:${cluster.id}"`));
+    assert.equal(clusterShapes.length, 1);
+    assert.match(clusterShapes[0], /<a:tabLst><a:tab pos="[1-9][0-9]*"/);
+    assert.match(clusterShapes[0], /<a:t>\t正文连续编辑<\/a:t>/);
   } finally {
     await browser.close();
     await rm(temp, { recursive: true, force: true });

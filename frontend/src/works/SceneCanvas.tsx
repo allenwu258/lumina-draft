@@ -7,9 +7,11 @@ import type {
 import { SceneRenderer, decodeAsset } from '@lumina/scene-renderer';
 import type { SceneIR, TextNode } from '@lumina/scene-core';
 import { fitCanvas } from '../scene/fitCanvas';
+import { editableNodeText, findTextCluster, textClusterMap } from './text-cluster';
 import {
+  clusterTextOffsetAtPoint,
+  clusterLayout,
   createHitTest,
-  editableText,
   hitsSelectionEdge,
   inputTop,
   inputTypography,
@@ -18,9 +20,68 @@ import {
   textOffsetAtPoint,
   textLayout,
   translateScene,
+  translateSceneNodes,
+  type EditTarget,
   type SelectionTarget,
   type WorkEditorState,
 } from './scene-edit';
+
+function editableContent(node: Node): string {
+  let value = '';
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      value += (child.nodeValue || '').replace(/\r\n?/g, '\n');
+      continue;
+    }
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.tagName === 'BR') {
+      value += '\n';
+      continue;
+    }
+    const block = child.tagName === 'DIV' || child.tagName === 'P';
+    const placeholder = block && child.childNodes.length === 1 &&
+      child.firstChild instanceof HTMLBRElement;
+    if (block && value && !value.endsWith('\n')) value += '\n';
+    if (!placeholder) value += editableContent(child);
+  }
+  return value;
+}
+
+function editableSelectionOffset(root: HTMLElement) {
+  const selection = window.getSelection();
+  if (!selection?.anchorNode || !root.contains(selection.anchorNode)) return null;
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.setEnd(selection.anchorNode, selection.anchorOffset);
+  return editableContent(range.cloneContents()).length;
+}
+
+function setEditableCaret(root: HTMLElement, offset: number) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let remaining = Math.max(0, offset);
+  let last: Text | null = null;
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    last = node;
+    if (remaining <= node.length) {
+      const range = document.createRange();
+      range.setStart(node, remaining);
+      range.collapse(true);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      return;
+    }
+    remaining -= node.length;
+  }
+  const range = document.createRange();
+  if (last) range.setStart(last, last.length);
+  else range.selectNodeContents(root);
+  range.collapse(false);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+}
 
 type Props = {
   workId: string;
@@ -28,12 +89,12 @@ type Props = {
   scene: SceneIR;
   editor: WorkEditorState;
   selected: SelectionTarget | null;
-  editingNodeId: string | null;
+  editingTarget: EditTarget | null;
   onSelect: (target: SelectionTarget | null) => void;
-  onEditStart: (nodeId: string) => void;
+  onEditStart: (target: EditTarget) => void;
   onEditEnd: () => void;
-  onMove: (rootId: string, dx: number, dy: number) => void;
-  onTextChange: (nodeId: string, sourceText: string) => void;
+  onMove: (target: SelectionTarget, dx: number, dy: number) => void;
+  onTextChange: (target: EditTarget, sourceText: string, caretOffset: number) => void;
 };
 
 export function SceneCanvas({
@@ -42,7 +103,7 @@ export function SceneCanvas({
   scene,
   editor,
   selected,
-  editingNodeId,
+  editingTarget,
   onSelect,
   onEditStart,
   onEditEnd,
@@ -64,19 +125,40 @@ export function SceneCanvas({
     moved: boolean;
     editOnRelease: boolean;
   } | null>(null);
-  const textInput = useRef<HTMLTextAreaElement>(null);
+  const textInput = useRef<HTMLTextAreaElement | HTMLDivElement>(null);
   const caretOffset = useRef<number | null>(null);
   const [scale, setScale] = useState(1);
   const [error, setError] = useState('');
   const [hovered, setHovered] = useState<SelectionTarget | null>(null);
   const [pressed, setPressed] = useState(false);
-  const [preview, setPreview] = useState<{ rootId: string; dx: number; dy: number } | null>(null);
-  const hitTest = useMemo(() => createHitTest(scene), [scene]);
+  const [preview, setPreview] = useState<{ target: SelectionTarget; dx: number; dy: number } | null>(null);
+  const hitTest = useMemo(() => createHitTest(scene, editor), [scene, editor]);
   const renderedScene = useMemo(() => preview
-    ? translateScene(scene, preview.rootId, preview.dx, preview.dy)
+    ? preview.target.memberNodeIds.length > 1
+      ? translateSceneNodes(scene, preview.target.memberNodeIds, preview.dx, preview.dy)
+      : translateScene(scene, preview.target.selectionRootId, preview.dx, preview.dy)
     : scene, [scene, preview]);
   const ratio = scene.page.width / scene.page.height;
   sceneRef.current = scene;
+
+  const editingKey = editingTarget ? `${editingTarget.kind}:${editingTarget.id}` : null;
+  const editingCluster = editingTarget?.kind === 'cluster'
+    ? findTextCluster(scene, editingTarget.id, editor.clusters) || null
+    : null;
+  const editingNode = editingTarget?.kind === 'node'
+    ? scene.nodes.find((item): item is TextNode => item.id === editingTarget.id && item.kind === 'text') || null
+    : null;
+  const editingMembers = editingCluster?.members || (editingNode ? [{
+    nodeId: editingNode.id,
+    text: editableNodeText(editingNode),
+    style: editingNode.text.paragraphs[0]?.runs[0]?.style || null,
+    gapBefore: 0,
+  }] : []);
+  const editingText = editingCluster?.text || (editingNode ? editableNodeText(editingNode) : '');
+  const layout = editingCluster ? clusterLayout(scene, editingCluster, editor)
+    : editingNode ? textLayout(scene, editingNode, editor) : null;
+  const style = editingMembers[0]?.style || editingNode?.text.paragraphs[0]?.runs[0]?.style || null;
+  const editingTop = layout && style ? inputTop(style, layout) : 0;
 
   const resize = () => {
     if (!host.current || !renderer.current) return;
@@ -145,15 +227,17 @@ export function SceneCanvas({
   }, [pageId, renderedScene]);
 
   useLayoutEffect(() => {
-    renderer.current?.setHiddenNodeIds(editingNodeId ? [editingNodeId] : []);
+    renderer.current?.setHiddenNodeIds(editingCluster?.memberNodeIds || (editingNode ? [editingNode.id] : []));
     const input = textInput.current;
-    if (editingNodeId && input) {
-      input.focus({ preventScroll: true });
-      const offset = caretOffset.current ?? input.value.length;
-      input.setSelectionRange(offset, offset);
+    if (editingKey && input) {
+      if (document.activeElement !== input) input.focus({ preventScroll: true });
+      if (caretOffset.current !== null) {
+        if (input instanceof HTMLTextAreaElement) input.setSelectionRange(caretOffset.current, caretOffset.current);
+        else setEditableCaret(input, caretOffset.current);
+      }
     }
     caretOffset.current = null;
-  }, [editingNodeId]);
+  }, [editingKey, editingText, editingCluster?.memberNodeIds, editingNode?.id]);
 
   const clearPress = useCallback(() => {
     const active = press.current;
@@ -178,7 +262,7 @@ export function SceneCanvas({
   function targetAt(position: { x: number; y: number }) {
     const { x, y } = position;
     const target = hitTest(x, y, scale);
-    if (!editingNodeId && selected && selectionFrame &&
+    if (!editingTarget && selected && selectionFrame &&
       (!target || sameSelection(target, selected)) && hitsSelectionEdge(selectionFrame, x, y, 4 / scale)) {
       return { target: selected, onEdge: true };
     }
@@ -195,7 +279,7 @@ export function SceneCanvas({
     const { target, onEdge } = targetAt(point(event));
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
-    if (editingNodeId) onEditEnd();
+    if (editingTarget) onEditEnd();
     updateHovered(event.pointerType === 'touch' ? null : target);
     onSelect(target);
     if (!target || target.locked) return;
@@ -207,7 +291,7 @@ export function SceneCanvas({
       scale,
       threshold: event.pointerType === 'touch' ? 8 : 5,
       moved: false,
-      editOnRelease: !onEdge && !editingNodeId && target.textNodeId === target.nodeId &&
+      editOnRelease: !onEdge && !editingTarget && target.textNodeId === target.nodeId &&
         sameSelection(target, selected),
     };
     setPressed(true);
@@ -216,7 +300,7 @@ export function SceneCanvas({
 
   function pointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     if (!press.current) {
-      if (event.pointerType !== 'touch' && !editingNodeId && loadedPage.current === pageId) {
+      if (event.pointerType !== 'touch' && !editingTarget && loadedPage.current === pageId) {
         updateHovered(targetAt(point(event)).target);
       }
       return;
@@ -227,7 +311,7 @@ export function SceneCanvas({
     const dy = event.clientY - active.startClientY;
     if (!active.moved && Math.hypot(dx, dy) < active.threshold) return;
     active.moved = true;
-    setPreview({ rootId: active.target.selectionRootId, dx: dx / active.scale, dy: dy / active.scale });
+    setPreview({ target: active.target, dx: dx / active.scale, dy: dy / active.scale });
   }
 
   function pointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -238,15 +322,23 @@ export function SceneCanvas({
     const dy = event.clientY - active.startClientY;
     const position = point(event);
     if (active.moved || Math.hypot(dx, dy) >= active.threshold) {
-      if (dx || dy) onMove(active.target.selectionRootId, dx / active.scale, dy / active.scale);
+      if (dx || dy) onMove(active.target, dx / active.scale, dy / active.scale);
       const withinPage = position.x >= 0 && position.y >= 0 &&
         position.x <= scene.page.width && position.y <= scene.page.height;
       updateHovered(withinPage && event.pointerType !== 'touch' ? active.target : null);
     } else if (active.editOnRelease && active.target.textNodeId &&
       hitTest(position.x, position.y, scale)?.nodeId === active.target.nodeId) {
-      const node = scene.nodes.find((item): item is TextNode => item.id === active.target.textNodeId && item.kind === 'text');
-      caretOffset.current = node ? textOffsetAtPoint(node, position.x, position.y) : null;
-      onEditStart(active.target.textNodeId);
+      const cluster = active.target.memberNodeIds.length > 1
+        ? findTextCluster(scene, active.target.clusterId, editor.clusters)
+        : null;
+      if (cluster?.editable) {
+        caretOffset.current = clusterTextOffsetAtPoint(scene, cluster, position.x, position.y);
+        onEditStart({ kind: 'cluster', id: active.target.clusterId });
+      } else {
+        const node = scene.nodes.find((item): item is TextNode => item.id === active.target.textNodeId && item.kind === 'text');
+        caretOffset.current = node ? textOffsetAtPoint(node, position.x, position.y) : null;
+        onEditStart({ kind: 'node', id: active.target.textNodeId });
+      }
     }
   }
 
@@ -261,7 +353,7 @@ export function SceneCanvas({
   }
 
   function keyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (editingNodeId || event.target !== event.currentTarget) return;
+    if (editingTarget || event.target !== event.currentTarget) return;
     if (event.key === 'Escape') {
       if (press.current) {
         event.preventDefault();
@@ -278,7 +370,12 @@ export function SceneCanvas({
     if (!selected || selected.locked || press.current || event.ctrlKey || event.metaKey || event.altKey) return;
     if ((event.key === 'Enter' || event.key === 'F2') && selected.textNodeId) {
       event.preventDefault();
-      onEditStart(selected.textNodeId);
+      const cluster = selected.memberNodeIds.length > 1
+        ? findTextCluster(scene, selected.clusterId, editor.clusters)
+        : null;
+      onEditStart(cluster?.editable
+        ? { kind: 'cluster', id: selected.clusterId }
+        : { kind: 'node', id: selected.textNodeId });
       return;
     }
     const distance = event.shiftKey ? 10 : 1;
@@ -293,21 +390,14 @@ export function SceneCanvas({
             : null;
     if (!delta) return;
     event.preventDefault();
-    onMove(selected.selectionRootId, delta.x, delta.y);
+    onMove(selected, delta.x, delta.y);
   }
 
-  const editingNode = editingNodeId
-    ? scene.nodes.find((item): item is TextNode => item.id === editingNodeId && item.kind === 'text')
-    : null;
-  const editingText = editingNode ? editableText(editingNode) : '';
-  const layout = editingNode && textLayout(scene, editingNode, editor);
-  const style = editingNode?.text.paragraphs[0]?.runs[0]?.style;
-  const editingTop = layout && style ? inputTop(style, layout) : 0;
   const selectionFrame = selected ? selectionBounds(scene, selected, editor) : null;
-  const hoverFrame = hovered && !pressed && !editingNode && !sameSelection(hovered, selected)
+  const hoverFrame = hovered && !pressed && !editingTarget && !sameSelection(hovered, selected)
     ? selectionBounds(scene, hovered, editor)
     : null;
-  const cursor = editingNode
+  const cursor = editingTarget
     ? 'default'
     : pressed
       ? 'grabbing'
@@ -320,7 +410,7 @@ export function SceneCanvas({
   return (
     <div className="work-canvas-stage" onPointerDown={(event) => {
       if (event.target !== event.currentTarget || event.button !== 0 || !event.isPrimary) return;
-      if (editingNodeId) onEditEnd();
+      if (editingTarget) onEditEnd();
       onSelect(null);
       setHovered(null);
       host.current?.focus({ preventScroll: true });
@@ -349,7 +439,7 @@ export function SceneCanvas({
             style={{ left: hoverFrame.x * scale, top: hoverFrame.y * scale, width: hoverFrame.width * scale, height: hoverFrame.height * scale }}
           />
         )}
-        {selectionFrame && !editingNode && (
+        {selectionFrame && !editingTarget && (
           <div
             className={`scene-selection ${selected?.locked ? 'locked' : ''}`}
             data-testid="scene-selection"
@@ -364,16 +454,21 @@ export function SceneCanvas({
           </div>
         )}
         <span className="scene-selection-status" role="status">
-          {editingNode ? '正在编辑文本' : selected?.locked ? '已选中合成内容，无法编辑' :
-            selected?.textNodeId ? '已选中文本框，按 Enter 编辑' : selected ? '已选中元素' : ''}
+          {editingTarget ? '正在编辑文本' : selected?.locked ? '已选中合成内容，无法编辑' :
+            selected && selected.memberNodeIds.length > 1 ? '已选中文本组，双击编辑' :
+              selected?.textNodeId ? '已选中文本框，按 Enter 编辑' : selected ? '已选中元素' : ''}
         </span>
-        {editingNode && layout && style && (
+        {editingTarget?.kind === 'node' && editingNode && layout && style && (
           <textarea
-            ref={textInput}
+            ref={textInput as React.RefObject<HTMLTextAreaElement>}
             className="scene-text-editor"
             aria-label="文字内容"
             value={editingText}
-            onChange={(event) => onTextChange(editingNode.id, event.target.value)}
+            onChange={(event) => onTextChange(
+              editingTarget,
+              event.currentTarget.value,
+              event.currentTarget.selectionStart,
+            )}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;
               if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
@@ -389,12 +484,65 @@ export function SceneCanvas({
               left: layout.box.x * scale,
               top: editingTop * scale,
               width: layout.box.width,
-              height: Math.max(layout.lineHeight * Math.max(1, editingNode.text.lines.length), layout.box.y + layout.box.height - editingTop,
+              height: Math.max(layout.lineHeight * Math.max(1, editingNode.text.lines.length),
+                layout.box.y + layout.box.height - editingTop,
                 editingNode.frame.y + editingNode.frame.height - editingTop),
               transform: `scale(${scale})`,
               color: style.color,
             }}
           />
+        )}
+        {editingTarget?.kind === 'cluster' && editingCluster && layout && style && (
+          <div
+            ref={textInput as React.RefObject<HTMLDivElement>}
+            className="scene-text-editor"
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline="true"
+            aria-label="文字内容"
+            data-editing-kind={editingTarget.kind}
+            onInput={(event) => {
+              const root = event.currentTarget;
+              const nextText = editableContent(root);
+              caretOffset.current = editableSelectionOffset(root);
+              onTextChange(editingTarget, nextText, caretOffset.current ?? nextText.length);
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
+                event.preventDefault();
+                event.stopPropagation();
+                onEditEnd();
+                host.current?.focus({ preventScroll: true });
+              }
+            }}
+            onPointerDown={(event) => event.stopPropagation()}
+            style={{
+              ...inputTypography(style, layout),
+              left: layout.box.x * scale,
+              top: editingTop * scale,
+              width: layout.box.width,
+              height: Math.max(layout.box.height, layout.lineHeight),
+              transform: `scale(${scale})`,
+              color: style.color,
+            }}
+          >
+            {editingMembers.map((member) => {
+              const memberStyle = member.style || style;
+              return <span key={member.nodeId} style={{
+                fontFamily: memberStyle.fontFamily,
+                fontSize: `${memberStyle.fontSize}px`,
+                fontWeight: memberStyle.fontWeight,
+                fontStyle: memberStyle.fontStyle as CSSProperties['fontStyle'],
+                letterSpacing: `${memberStyle.letterSpacing}px`,
+                textDecoration: memberStyle.decoration,
+                color: memberStyle.color,
+                marginLeft: member.gapBefore ? `${member.gapBefore}px` : undefined,
+                whiteSpace: 'pre-wrap',
+              }}>{member.text}</span>;
+            })}
+          </div>
         )}
         {error && <div className="work-canvas-error" role="alert">{error}</div>}
       </div>
