@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
+import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
 
 function editableScene(sourceText = '纵横家思想') {
   const style = {
@@ -125,6 +126,61 @@ function siblingConstrainedTextScene() {
     { sourcePath: 'main/box/text', sourceText: bodyText, nodeId: 'text', reason: null, target: { kind: 'text', nodeId: 'text' } },
   ];
   return { scene, bodyText };
+}
+
+function multilineClusterScene(): SceneIR {
+  const scene = editableScene('placeholder') as unknown as SceneIR;
+  const owner = scene.nodes.find((node) => node.id === 'box');
+  if (!owner || owner.kind !== 'group') throw new Error('Text owner is missing');
+  owner.frame = { x: 585, y: 155, width: 140, height: 110 };
+
+  const baseStyle = scene.nodes.find((node) => node.kind === 'text') as TextNode;
+  const style: TextStyle = { ...baseStyle.text.paragraphs[0].runs[0].style, fontSize: 13 };
+  const members = [
+    { id: 'yes', text: '是', x: 601, y: 209.203, baseline: 224.203, color: '#38d6c3' },
+    { id: 'yes-value', text: '：完成', x: 614, y: 209.203, baseline: 224.203, color: '#c5d0dc' },
+    { id: 'no', text: '否', x: 601, y: 228.047, baseline: 243.047, color: '#e8c46f' },
+    { id: 'no-value', text: '：修订计划', x: 614, y: 228.047, baseline: 243.047, color: '#c5d0dc' },
+  ] satisfies { id: string; text: string; x: number; y: number; baseline: number; color: string }[];
+  const textNodes: TextNode[] = members.map((member) => {
+    const runId = `${member.id}-run`;
+    const frame = { x: member.x, y: member.y, width: member.text.length * 13, height: 19 };
+    const memberStyle = { ...style, color: member.color };
+    return {
+      id: member.id,
+      sourcePath: `main/box/${member.id}`,
+      kind: 'text',
+      frame,
+      text: {
+        ownerId: 'box',
+        sourceText: member.text,
+        paragraphs: [{ runs: [{ id: runId, sourceStart: 0, sourceEnd: member.text.length, style: memberStyle }] }],
+        lines: [{
+          frame,
+          baseline: member.baseline,
+          fragments: [{
+            runId, sourceStart: 0, sourceEnd: member.text.length, displayText: member.text,
+            frame, baseline: member.baseline, measuredWidth: frame.width,
+          }],
+        }],
+      },
+    };
+  });
+
+  scene.nodes = scene.nodes.filter((node) => node.kind !== 'text').concat(textNodes);
+  scene.paintOps = scene.paintOps.flatMap((operation) =>
+    operation.op === 'draw' && operation.nodeId === baseStyle.id
+      ? textNodes.map((node) => ({ op: 'draw' as const, nodeId: node.id }))
+      : operation,
+  );
+  scene.textInventory = textNodes.map((node) => ({
+    sourcePath: node.sourcePath,
+    sourceText: node.text.sourceText,
+    nodeId: node.id,
+    reason: null,
+    target: { kind: 'text' as const, nodeId: node.id },
+  }));
+  return scene;
 }
 
 test('preserves padded text anchors while editing, aligning, dragging and reopening', async ({ page }) => {
@@ -513,7 +569,8 @@ test('edits a shared-owner text cluster after dragging all members', async ({ pa
 
   const editor = page.getByLabel('文字内容');
   await expect(editor).toBeFocused();
-  await expect(editor).toContainText(`权力导向｜${fixture.bodyText}`);
+  await expect.poll(() => editor.evaluate((element) => (element as HTMLElement).innerText))
+    .toBe(`权力导向｜\n${fixture.bodyText}`);
   await expect(editor.locator('span')).toHaveCount(3);
   const metrics = await editor.evaluate((input: HTMLElement) => ({
     clientHeight: input.clientHeight,
@@ -581,7 +638,8 @@ test('edits a shared-owner text cluster in one styled field and saves v2 topolog
   await page.mouse.dblclick(movedPoint.x, movedPoint.y);
   const editor = page.getByRole('textbox', { name: '文字内容' });
   await expect(editor).toBeVisible();
-  await expect(editor).toContainText('权力导向｜服务既有权力目标时，未必能保护弱势者');
+  await expect.poll(() => editor.evaluate((element) => (element as HTMLElement).innerText))
+    .toBe('权力导向｜\n服务既有权力目标时，未必能保护弱势者');
   await expect(editor.locator('span')).toHaveCount(3);
 
   await editor.fill('权力导向｜策略调整后的完整说明');
@@ -601,4 +659,85 @@ test('edits a shared-owner text cluster in one styled field and saves v2 topolog
   expect(memberTexts.join('')).toBe('权力导向｜策略调整后的完整说明');
   expect(savedScene.textInventory.map((item) => item.sourceText).join(''))
     .toContain('权力导向｜策略调整后的完整说明');
+});
+
+test('keeps Canvas text visible and preserves visual line breaks in a shared text cluster', async ({ page }) => {
+  const scene = multilineClusterScene();
+  const work = {
+    id: 'multiline-work',
+    name: '多行文本编辑测试',
+    type: 'presentation',
+    revision: 1,
+    page_count: 1,
+    pages: [{ id: 'multiline-page', position: 1, title: '多行文本' }],
+    latest_export: null,
+  };
+  let savedScene = scene;
+  let savedEditor: any = { version: 1, text: {} };
+  let revision = 1;
+  await page.route('**/api/v1/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && path === '/api/v1/works/multiline-work')
+      return route.fulfill({ json: { ...work, revision } });
+    if (request.method() === 'GET' && path === '/api/v1/works/multiline-work/pages/multiline-page')
+      return route.fulfill({ json: { ...work.pages[0], scene_hash: 'e'.repeat(64), scene: savedScene, editor: savedEditor } });
+    if (request.method() === 'PUT' && path === '/api/v1/works/multiline-work/pages/multiline-page') {
+      const body = request.postDataJSON() as { scene: SceneIR; editor: any };
+      savedScene = body.scene;
+      savedEditor = body.editor;
+      revision += 1;
+      return route.fulfill({ json: { work_revision: revision, page_id: 'multiline-page', scene_hash: 'f'.repeat(64), editor: savedEditor, saved_at: new Date().toISOString() } });
+    }
+    throw new Error(`Unexpected request: ${request.method()} ${path}`);
+  });
+
+  await page.goto('/edit/multiline-work');
+  const host = page.locator('.work-canvas-host');
+  const canvas = host.locator('canvas');
+  await expect(canvas).toBeVisible();
+  await expect.poll(() => canvas.evaluate((element) =>
+    (element as HTMLCanvasElement).getContext('2d')!.getImageData(602, 210, 1, 1).data[3],
+  )).toBe(255);
+  const initialPixels = createHash('sha256').update(await canvas.evaluate((element) =>
+    (element as HTMLCanvasElement).toDataURL(),
+  )).digest('hex');
+  const bounds = await host.boundingBox();
+  expect(bounds).not.toBeNull();
+  const point = {
+    x: bounds!.x + 620 * bounds!.width / 800,
+    y: bounds!.y + 216 * bounds!.height / 450,
+  };
+  await page.mouse.dblclick(point.x, point.y);
+
+  const editor = page.getByRole('textbox', { name: '文字内容' });
+  await expect(editor).toBeFocused();
+  await expect.poll(() => editor.evaluate((element) => (element as HTMLElement).innerText))
+    .toBe('是：完成\n否：修订计划');
+  const overlayColor = await editor.evaluate((element) => getComputedStyle(element).color);
+  expect(overlayColor).toBe('rgba(0, 0, 0, 0)');
+  const editPixels = createHash('sha256').update(await canvas.evaluate((element) =>
+    (element as HTMLCanvasElement).toDataURL(),
+  )).digest('hex');
+  expect(editPixels).toBe(initialPixels);
+
+  await editor.fill('是：已完成\n否：修订计划');
+  await expect.poll(() => editor.evaluate((element) => (element as HTMLElement).innerText))
+    .toBe('是：已完成\n否：修订计划');
+  await page.getByRole('button', { name: '保存' }).click();
+  await expect(page.getByText('已保存 · v2')).toBeVisible();
+  const savedCluster = Object.values(savedEditor.clusters)[0] as { lineBreakBeforeNodeIds: string[] };
+  expect(savedCluster.lineBreakBeforeNodeIds).toContain('no');
+
+  await page.reload();
+  await expect(canvas).toBeVisible();
+  const reopenedBounds = await host.boundingBox();
+  expect(reopenedBounds).not.toBeNull();
+  await page.mouse.dblclick(
+    reopenedBounds!.x + 620 * reopenedBounds!.width / 800,
+    reopenedBounds!.y + 216 * reopenedBounds!.height / 450,
+  );
+  const reopenedEditor = page.getByRole('textbox', { name: '文字内容' });
+  await expect.poll(() => reopenedEditor.evaluate((element) => (element as HTMLElement).innerText))
+    .toBe('是：已完成\n否：修订计划');
 });

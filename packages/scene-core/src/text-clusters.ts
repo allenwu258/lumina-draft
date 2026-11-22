@@ -7,6 +7,7 @@ export type TextClusterMember = {
   text: string;
   style: TextStyle | null;
   gapBefore: number;
+  lineBreakBefore: boolean;
 };
 
 export type TextClusterRange = { nodeId: string; start: number; end: number };
@@ -25,7 +26,11 @@ export type TextCluster = {
   editable: boolean;
 };
 
-export type SavedTextCluster = { memberNodeIds: string[]; layout?: WorkTextLayout };
+export type SavedTextCluster = {
+  memberNodeIds: string[];
+  layout?: WorkTextLayout;
+  lineBreakBeforeNodeIds?: string[];
+};
 
 type DrawEntry = { nodeId: string; order: number; context: string; visible: boolean };
 
@@ -121,21 +126,36 @@ function drawEntries(scene: SceneIR, nodes: Map<string, TextNode>) {
 }
 
 function buildCluster(ownerId: string, entries: DrawEntry[], nodes: Map<string, TextNode>, saved?: SavedTextCluster): TextCluster {
+  const savedLineBreaks = saved?.lineBreakBeforeNodeIds
+    ? new Set(saved.lineBreakBeforeNodeIds)
+    : null;
   const members = entries.map((entry, index) => {
     const node = nodes.get(entry.nodeId)!;
     const previous = index ? nodes.get(entries[index - 1].nodeId)! : null;
     const previousEnd = previous && lineEdge(previous, false);
     const currentStart = lineEdge(node, true);
     const sameBaseline = previousEnd && currentStart && Math.abs(previousEnd.baseline - currentStart.baseline) <= 1;
+    const lineBreakBefore = index > 0 && (savedLineBreaks
+      ? savedLineBreaks.has(node.id)
+      : !sameBaseline);
     const gapBefore = sameBaseline
       ? Math.max(0, currentStart.frame.x - previousEnd.frame.x - previousEnd.frame.width)
       : 0;
-    return { nodeId: node.id, order: entry.order, frame: visualFrame(node), text: visibleText(node), style: firstStyle(node), gapBefore };
+    return {
+      nodeId: node.id,
+      order: entry.order,
+      frame: visualFrame(node),
+      text: visibleText(node),
+      style: firstStyle(node),
+      gapBefore,
+      lineBreakBefore,
+    };
   });
   const memberNodeIds = members.map((member) => member.nodeId);
   const ranges: TextClusterRange[] = [];
   let text = '';
   for (const member of members) {
+    if (member.lineBreakBefore) text += '\n';
     const start = text.length;
     text += member.text;
     ranges.push({ nodeId: member.nodeId, start, end: text.length });

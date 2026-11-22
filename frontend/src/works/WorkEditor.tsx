@@ -324,10 +324,17 @@ export function WorkEditor({ workId }: { workId: string }) {
     }
     const cluster = findTextCluster(current.scene, target.id, current.editor.clusters);
     if (!cluster || !cluster.editable) return;
-    const memberTexts = distributeClusterText(cluster, nextText, caretOffset);
+    const distribution = distributeClusterText(cluster, nextText, caretOffset);
     const layout = clusterLayout(current.scene, cluster, current.editor);
-    const editor = saveClusterLayout(current.editor, cluster, layout);
-    const scene = reflowTextCluster(current.scene, cluster, memberTexts, layout);
+    const editor = saveClusterLayout(current.editor, cluster, layout, distribution.lineBreakBeforeNodeIds);
+    const scene = reflowTextCluster(
+      current.scene,
+      cluster,
+      distribution.memberTexts,
+      layout,
+      undefined,
+      distribution.lineBreakBeforeNodeIds,
+    );
     const nextCluster = findTextCluster(scene, target.id, editor.clusters);
     const nextEditor = nextCluster ? saveClusterLayout(editor, nextCluster, layout) : editor;
     setPage({ ...current, scene, editor: nextEditor });

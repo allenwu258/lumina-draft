@@ -11,7 +11,11 @@ import { editableNodeText, textClusterMap, type TextCluster, type TextClusterRan
 
 export type { TextAlign };
 type TextLayoutEntry = { align: TextAlign } & Partial<Omit<WorkTextLayout, 'align'>>;
-export type ClusterLayoutEntry = { memberNodeIds: string[]; layout: WorkTextLayout };
+export type ClusterLayoutEntry = {
+  memberNodeIds: string[];
+  layout: WorkTextLayout;
+  lineBreakBeforeNodeIds?: string[];
+};
 export type WorkEditorState = {
   version: 2;
   text: Record<string, TextLayoutEntry>;
@@ -52,7 +56,13 @@ export function normalizeEditor(value: unknown): WorkEditorState {
     if (!Array.isArray(item?.memberNodeIds) || item.memberNodeIds.length < 2 ||
       !layout || !['left', 'center', 'right'].includes(layout.align) || !layout.box ||
       !Number.isFinite(layout.baseline) || !Number.isFinite(layout.lineHeight) || layout.lineHeight <= 0) continue;
-    clusters[id] = { memberNodeIds: [...item.memberNodeIds], layout };
+    clusters[id] = {
+      memberNodeIds: [...item.memberNodeIds],
+      layout,
+      ...(Array.isArray(item.lineBreakBeforeNodeIds) ? {
+        lineBreakBeforeNodeIds: item.lineBreakBeforeNodeIds.filter((nodeId): nodeId is string => typeof nodeId === 'string'),
+      } : {}),
+    };
   }
   return { version: 2, text, clusters };
 }
@@ -275,6 +285,40 @@ function editableFragments(node: TextNode): EditableFragment[] {
   return fragments;
 }
 
+export type TextCaretRect = { x: number; y: number; width: number; height: number };
+
+function caretInFragment(node: TextNode, entry: EditableFragment, offset: number): TextCaretRect {
+  const runs = new Map(node.text.paragraphs.flatMap((paragraph) => paragraph.runs).map((run) => [run.id, run]));
+  const style = runs.get(entry.fragment.runId)?.style || firstStyle(node);
+  const measure = document.createElement('canvas').getContext('2d')!;
+  measure.font = fontString(style);
+  measure.letterSpacing = `${style.letterSpacing}px`;
+  const localOffset = Math.max(0, Math.min(entry.fragment.displayText.length, offset - entry.offset));
+  return {
+    x: entry.fragment.frame.x + measure.measureText(entry.fragment.displayText.slice(0, localOffset)).width,
+    y: entry.fragment.frame.y,
+    width: 1,
+    height: entry.fragment.frame.height,
+  };
+}
+
+export function textCaretRect(node: TextNode, offset: number): TextCaretRect {
+  const fragments = editableFragments(node);
+  if (!fragments.length) return { x: node.frame.x, y: node.frame.y, width: 1, height: node.frame.height };
+  const normalized = Math.max(0, Math.min(editableText(node).length, offset));
+  const entry = fragments.find((item) => normalized <= item.offset + item.fragment.displayText.length) || fragments.at(-1)!;
+  return caretInFragment(node, entry, normalized);
+}
+
+export function clusterCaretRect(scene: SceneIR, cluster: TextCluster, offset: number): TextCaretRect {
+  const nodes = new Map(scene.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
+  const normalized = Math.max(0, Math.min(cluster.text.length, offset));
+  const range = cluster.ranges.find((item) => normalized <= item.end) || cluster.ranges.at(-1);
+  const node = range ? nodes.get(range.nodeId) : undefined;
+  if (!node || !range) return { x: cluster.frame.x, y: cluster.frame.y, width: 1, height: cluster.frame.height };
+  return textCaretRect(node, Math.max(0, normalized - range.start));
+}
+
 function firstLineIndent(node: TextNode, box: Rect, align: TextAlign) {
   if (align !== 'left') return 0;
   const line = node.text.lines.find((item) => item.frame.width > 0);
@@ -312,13 +356,31 @@ export function distributeClusterText(
   if (destination < 0) destination = cluster.ranges.findIndex((range) => range.start >= insertionOffset);
   if (destination < 0) destination = Math.max(0, cluster.ranges.length - 1);
 
-  return Object.fromEntries(cluster.ranges.map((range, index) => {
+  const memberTexts = Object.fromEntries(cluster.ranges.map((range, index) => {
     const memberText = cluster.members[index].text;
     const localStart = Math.max(0, Math.min(memberText.length, start - range.start));
     const localEnd = Math.max(localStart, Math.min(memberText.length, oldEnd - range.start));
     return [range.nodeId,
       memberText.slice(0, localStart) + (index === destination ? inserted : '') + memberText.slice(localEnd)];
   })) as Record<string, string>;
+
+  const replacementDelta = nextText.length - cluster.text.length;
+  const lineBreakBeforeNodeIds = cluster.members.slice(1).flatMap((member, index) => {
+    if (!member.lineBreakBefore) return [];
+    const separatorOffset = cluster.ranges[index + 1].start - 1;
+    let nextSeparatorOffset: number | null;
+    if (separatorOffset < start) nextSeparatorOffset = separatorOffset;
+    else if (separatorOffset >= oldEnd) nextSeparatorOffset = separatorOffset + replacementDelta;
+    else {
+      const insertedBreak = inserted.indexOf('\n');
+      nextSeparatorOffset = insertedBreak < 0 ? null : start + insertedBreak;
+    }
+    return nextSeparatorOffset !== null && nextText[nextSeparatorOffset] === '\n'
+      ? [member.nodeId]
+      : [];
+  });
+
+  return { memberTexts, lineBreakBeforeNodeIds };
 }
 
 export function textOffsetAtPoint(node: TextNode, x: number, y: number): number {
@@ -462,12 +524,19 @@ export function saveClusterLayout(
   editor: WorkEditorState,
   cluster: TextCluster,
   layout: WorkTextLayout,
+  lineBreakBeforeNodeIds = cluster.members
+    .filter((member) => member.lineBreakBefore)
+    .map((member) => member.nodeId),
 ): WorkEditorState {
   return {
     ...editor,
     clusters: {
       ...editor.clusters,
-      [cluster.id]: { memberNodeIds: [...cluster.memberNodeIds], layout: { ...layout, box: { ...layout.box } } },
+      [cluster.id]: {
+        memberNodeIds: [...cluster.memberNodeIds],
+        lineBreakBeforeNodeIds: [...lineBreakBeforeNodeIds],
+        layout: { ...layout, box: { ...layout.box } },
+      },
     },
   };
 }
@@ -636,6 +705,9 @@ export function reflowTextCluster(
   memberTexts: Record<string, string>,
   layout: WorkTextLayout,
   styleOverride?: Partial<TextStyle>,
+  lineBreakBeforeNodeIds = cluster.members
+    .filter((member) => member.lineBreakBefore)
+    .map((member) => member.nodeId),
 ): SceneIR {
   const result = clone(scene);
   const nodes = new Map(result.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
@@ -677,7 +749,11 @@ export function reflowTextCluster(
     padding: '0',
     boxSizing: 'content-box',
   });
-  members.forEach((entry) => mirror.append(entry.span));
+  const lineBreaks = new Set(lineBreakBeforeNodeIds);
+  members.forEach((entry) => {
+    if (lineBreaks.has(entry.node.id)) mirror.append(document.createElement('br'));
+    mirror.append(entry.span);
+  });
   document.body.append(mirror);
 
   type MeasuredFragment = { nodeId: string; start: number; end: number; displayText: string; frame: Rect; measuredWidth: number; baseline: number; runId: string };

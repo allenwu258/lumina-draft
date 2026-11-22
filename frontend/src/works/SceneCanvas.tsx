@@ -5,11 +5,12 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import { SceneRenderer, decodeAsset } from '@lumina/scene-renderer';
-import type { SceneIR, TextNode } from '@lumina/scene-core';
+import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
 import { fitCanvas } from '../scene/fitCanvas';
 import { editableNodeText, findTextCluster, textClusterMap } from './text-cluster';
 import {
   clusterTextOffsetAtPoint,
+  clusterCaretRect,
   clusterLayout,
   createHitTest,
   hitsSelectionEdge,
@@ -18,6 +19,7 @@ import {
   sameSelection,
   selectionBounds,
   textOffsetAtPoint,
+  textCaretRect,
   textLayout,
   translateScene,
   translateSceneNodes,
@@ -57,30 +59,108 @@ function editableSelectionOffset(root: HTMLElement) {
 }
 
 function setEditableCaret(root: HTMLElement, offset: number) {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let remaining = Math.max(0, offset);
-  let last: Text | null = null;
-  while (walker.nextNode()) {
-    const node = walker.currentNode as Text;
-    last = node;
-    if (remaining <= node.length) {
-      const range = document.createRange();
-      range.setStart(node, remaining);
-      range.collapse(true);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      return;
+  const last = { node: null as Text | null };
+  const setCaret = (node: Node, position: number) => {
+    const range = document.createRange();
+    range.setStart(node, position);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  };
+  const visit = (parent: Node): boolean => {
+    for (const node of Array.from(parent.childNodes)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = node as Text;
+        last.node = text;
+        if (remaining <= text.length) {
+          setCaret(text, remaining);
+          return true;
+        }
+        remaining -= text.length;
+      } else if (node instanceof HTMLBRElement) {
+        if (remaining === 0) {
+          const range = document.createRange();
+          range.setStartBefore(node);
+          range.collapse(true);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+          return true;
+        }
+        remaining -= 1;
+        if (remaining === 0) {
+          const range = document.createRange();
+          range.setStartAfter(node);
+          range.collapse(true);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+          return true;
+        }
+      } else if (visit(node)) {
+        return true;
+      }
     }
-    remaining -= node.length;
-  }
+    return false;
+  };
+  if (visit(root)) return;
   const range = document.createRange();
-  if (last) range.setStart(last, last.length);
+  if (last.node) range.setStart(last.node, last.node.length);
   else range.selectNodeContents(root);
   range.collapse(false);
   const selection = window.getSelection();
   selection?.removeAllRanges();
   selection?.addRange(range);
+}
+
+type EditingMember = {
+  nodeId: string;
+  text: string;
+  style: TextStyle | null;
+  gapBefore: number;
+  lineBreakBefore: boolean;
+};
+
+const EMPTY_EDITING_MEMBERS: EditingMember[] = [];
+
+function populateEditableCluster(root: HTMLElement, members: EditingMember[]) {
+  root.replaceChildren();
+  for (const member of members) {
+    if (member.lineBreakBefore) root.append(document.createElement('br'));
+    const style = member.style;
+    const span = document.createElement('span');
+    span.dataset.nodeId = member.nodeId;
+    if (style) {
+      span.style.fontFamily = style.fontFamily;
+      span.style.fontSize = `${style.fontSize}px`;
+      span.style.fontWeight = style.fontWeight;
+      span.style.fontStyle = style.fontStyle;
+      span.style.letterSpacing = `${style.letterSpacing}px`;
+      span.style.textDecoration = style.decoration;
+      span.style.marginLeft = member.gapBefore ? `${member.gapBefore}px` : '';
+    }
+    span.style.color = 'transparent';
+    span.style.webkitTextFillColor = 'transparent';
+    span.style.whiteSpace = 'pre-wrap';
+    span.textContent = member.text;
+    root.append(span);
+  }
+}
+
+function syncEditableClusterStyles(root: HTMLElement, members: EditingMember[]) {
+  const byNodeId = new Map(members.map((member) => [member.nodeId, member]));
+  for (const span of root.querySelectorAll<HTMLElement>('[data-node-id]')) {
+    const member = byNodeId.get(span.dataset.nodeId || '');
+    if (!member?.style) continue;
+    span.style.fontFamily = member.style.fontFamily;
+    span.style.fontSize = `${member.style.fontSize}px`;
+    span.style.fontWeight = member.style.fontWeight;
+    span.style.fontStyle = member.style.fontStyle;
+    span.style.letterSpacing = `${member.style.letterSpacing}px`;
+    span.style.textDecoration = member.style.decoration;
+  }
 }
 
 type Props = {
@@ -126,7 +206,9 @@ export function SceneCanvas({
     editOnRelease: boolean;
   } | null>(null);
   const textInput = useRef<HTMLTextAreaElement | HTMLDivElement>(null);
+  const initializedClusterEditorKey = useRef<string | null>(null);
   const caretOffset = useRef<number | null>(null);
+  const [caretOffsetValue, setCaretOffsetValue] = useState<number | null>(null);
   const [scale, setScale] = useState(1);
   const [error, setError] = useState('');
   const [hovered, setHovered] = useState<SelectionTarget | null>(null);
@@ -153,12 +235,20 @@ export function SceneCanvas({
     text: editableNodeText(editingNode),
     style: editingNode.text.paragraphs[0]?.runs[0]?.style || null,
     gapBefore: 0,
+    lineBreakBefore: false,
   }] : []);
   const editingText = editingCluster?.text || (editingNode ? editableNodeText(editingNode) : '');
   const layout = editingCluster ? clusterLayout(scene, editingCluster, editor)
     : editingNode ? textLayout(scene, editingNode, editor) : null;
   const style = editingMembers[0]?.style || editingNode?.text.paragraphs[0]?.runs[0]?.style || null;
   const editingTop = layout && style ? inputTop(style, layout) : 0;
+  const caretFrame = editingTarget && caretOffsetValue !== null
+    ? editingCluster
+      ? clusterCaretRect(scene, editingCluster, caretOffsetValue)
+      : editingNode
+        ? textCaretRect(editingNode, caretOffsetValue)
+        : null
+    : null;
 
   const resize = () => {
     if (!host.current || !renderer.current) return;
@@ -227,17 +317,32 @@ export function SceneCanvas({
   }, [pageId, renderedScene]);
 
   useLayoutEffect(() => {
-    renderer.current?.setHiddenNodeIds(editingCluster?.memberNodeIds || (editingNode ? [editingNode.id] : []));
     const input = textInput.current;
     if (editingKey && input) {
+      let enteredCluster = false;
+      if (input instanceof HTMLDivElement) {
+        if (initializedClusterEditorKey.current !== editingKey) {
+          populateEditableCluster(input, editingMembers);
+          initializedClusterEditorKey.current = editingKey;
+          enteredCluster = true;
+        }
+        syncEditableClusterStyles(input, editingMembers);
+      }
       if (document.activeElement !== input) input.focus({ preventScroll: true });
       if (caretOffset.current !== null) {
+        setCaretOffsetValue(caretOffset.current);
         if (input instanceof HTMLTextAreaElement) input.setSelectionRange(caretOffset.current, caretOffset.current);
         else setEditableCaret(input, caretOffset.current);
+      } else if (enteredCluster) {
+        setCaretOffsetValue(editingText.length);
+        setEditableCaret(input, editingText.length);
       }
+    } else if (!editingKey) {
+      initializedClusterEditorKey.current = null;
+      setCaretOffsetValue(null);
     }
     caretOffset.current = null;
-  }, [editingKey, editingText, editingCluster?.memberNodeIds, editingNode?.id]);
+  }, [editingKey, editingText, editingCluster?.memberNodeIds, editingNode?.id, editingMembers]);
 
   const clearPress = useCallback(() => {
     const active = press.current;
@@ -333,10 +438,12 @@ export function SceneCanvas({
         : null;
       if (cluster?.editable) {
         caretOffset.current = clusterTextOffsetAtPoint(scene, cluster, position.x, position.y);
+        setCaretOffsetValue(caretOffset.current);
         onEditStart({ kind: 'cluster', id: active.target.clusterId });
       } else {
         const node = scene.nodes.find((item): item is TextNode => item.id === active.target.textNodeId && item.kind === 'text');
         caretOffset.current = node ? textOffsetAtPoint(node, position.x, position.y) : null;
+        setCaretOffsetValue(caretOffset.current);
         onEditStart({ kind: 'node', id: active.target.textNodeId });
       }
     }
@@ -464,11 +571,12 @@ export function SceneCanvas({
             className="scene-text-editor"
             aria-label="文字内容"
             value={editingText}
-            onChange={(event) => onTextChange(
-              editingTarget,
-              event.currentTarget.value,
-              event.currentTarget.selectionStart,
-            )}
+            onChange={(event) => {
+              const nextCaretOffset = event.currentTarget.selectionStart;
+              setCaretOffsetValue(nextCaretOffset);
+              onTextChange(editingTarget, event.currentTarget.value, nextCaretOffset);
+            }}
+            onSelect={(event) => setCaretOffsetValue(event.currentTarget.selectionStart)}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;
               if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
@@ -488,7 +596,9 @@ export function SceneCanvas({
                 layout.box.y + layout.box.height - editingTop,
                 editingNode.frame.y + editingNode.frame.height - editingTop),
               transform: `scale(${scale})`,
-              color: style.color,
+              color: 'transparent',
+              WebkitTextFillColor: 'transparent',
+              caretColor: 'transparent',
             }}
           />
         )}
@@ -505,8 +615,10 @@ export function SceneCanvas({
             onInput={(event) => {
               const root = event.currentTarget;
               const nextText = editableContent(root);
-              caretOffset.current = editableSelectionOffset(root);
-              onTextChange(editingTarget, nextText, caretOffset.current ?? nextText.length);
+              const nextCaretOffset = editableSelectionOffset(root) ?? nextText.length;
+              caretOffset.current = nextCaretOffset;
+              setCaretOffsetValue(nextCaretOffset);
+              onTextChange(editingTarget, nextText, nextCaretOffset);
             }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;
@@ -525,24 +637,24 @@ export function SceneCanvas({
               width: layout.box.width,
               height: Math.max(layout.box.height, layout.lineHeight),
               transform: `scale(${scale})`,
-              color: style.color,
+              color: 'transparent',
+              WebkitTextFillColor: 'transparent',
+              caretColor: 'transparent',
             }}
-          >
-            {editingMembers.map((member) => {
-              const memberStyle = member.style || style;
-              return <span key={member.nodeId} style={{
-                fontFamily: memberStyle.fontFamily,
-                fontSize: `${memberStyle.fontSize}px`,
-                fontWeight: memberStyle.fontWeight,
-                fontStyle: memberStyle.fontStyle as CSSProperties['fontStyle'],
-                letterSpacing: `${memberStyle.letterSpacing}px`,
-                textDecoration: memberStyle.decoration,
-                color: memberStyle.color,
-                marginLeft: member.gapBefore ? `${member.gapBefore}px` : undefined,
-                whiteSpace: 'pre-wrap',
-              }}>{member.text}</span>;
-            })}
-          </div>
+          />
+        )}
+        {caretFrame && (
+          <span
+            className="scene-text-caret"
+            data-testid="scene-text-caret"
+            aria-hidden="true"
+            style={{
+              left: caretFrame.x * scale,
+              top: caretFrame.y * scale,
+              width: Math.max(1, scale),
+              height: caretFrame.height * scale,
+            }}
+          />
         )}
         {error && <div className="work-canvas-error" role="alert">{error}</div>}
       </div>

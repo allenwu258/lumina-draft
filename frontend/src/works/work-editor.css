@@ -43,6 +43,9 @@
 .scene-lock-label{position:absolute;top:5px;right:5px;padding:3px 6px;border-radius:4px;background:#fff6e7;color:#734a1b;font-size:11px;white-space:nowrap}
 .scene-selection-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;pointer-events:none}
 .scene-text-editor{position:absolute;z-index:3;box-sizing:border-box;margin:0;padding:0;border:0;outline:1px dashed #2d8b63;background:transparent;overflow:hidden;resize:none;transform-origin:top left;cursor:text;user-select:text;caret-color:currentColor}
+.scene-text-editor::selection,.scene-text-editor *::selection{background:#2d8b6355;color:transparent}
+.scene-text-caret{position:absolute;z-index:4;box-sizing:border-box;background:#2d8b63;pointer-events:none;animation:scene-text-caret-blink 1s steps(2,start) infinite}
+@keyframes scene-text-caret-blink{50%{opacity:0}}
 .work-canvas-error{position:absolute;inset:auto 10px 10px;padding:8px 10px;background:#fff3f0;color:#a23f33;border:1px solid #edc9c3;font-size:12px}
 .work-page-placeholder,.work-editor-loading{display:flex;align-items:center;justify-content:center;gap:9px;color:#74808d;font-size:13px}
 .work-page-placeholder{flex:1}
