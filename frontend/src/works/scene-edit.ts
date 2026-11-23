@@ -1,6 +1,7 @@
 import type {
   Rect,
   GroupNode,
+  SceneNode,
   SceneIR,
   TextNode,
   TextStyle,
@@ -16,10 +17,15 @@ export type ClusterLayoutEntry = {
   layout: WorkTextLayout;
   lineBreakBeforeNodeIds?: string[];
 };
+export type DrawingGuide = { id: string; axis: 'x' | 'y'; position: number };
+export type WorkGridSettings = { enabled: boolean; visible?: boolean; spacing: number };
 export type WorkEditorState = {
   version: 2;
   text: Record<string, TextLayoutEntry>;
   clusters: Record<string, ClusterLayoutEntry>;
+  guides?: DrawingGuide[];
+  grid?: WorkGridSettings;
+  snappingEnabled?: boolean;
 };
 export type SelectionTarget = {
   nodeId: string;
@@ -64,7 +70,22 @@ export function normalizeEditor(value: unknown): WorkEditorState {
       } : {}),
     };
   }
-  return { version: 2, text, clusters };
+  const guides = Array.isArray(source.guides) ? source.guides.filter((guide) =>
+    typeof guide?.id === 'string' && (guide.axis === 'x' || guide.axis === 'y') &&
+    Number.isFinite(guide.position) && guide.position >= 0,
+  ) : [];
+  const grid = source.grid && typeof source.grid.enabled === 'boolean' &&
+    Number.isFinite(source.grid.spacing) && source.grid.spacing >= 4 && source.grid.spacing <= 100
+    ? { enabled: source.grid.enabled, visible: source.grid.visible === true, spacing: source.grid.spacing }
+    : undefined;
+  return {
+    version: 2,
+    text,
+    clusters,
+    ...(guides.length ? { guides } : {}),
+    ...(grid ? { grid } : {}),
+    ...(typeof source.snappingEnabled === 'boolean' ? { snappingEnabled: source.snappingEnabled } : {}),
+  };
 }
 
 function nodeMap(scene: SceneIR) {
@@ -86,20 +107,23 @@ function drawEntries(scene: SceneIR) {
   return entries;
 }
 
-function contains(frame: Rect, x: number, y: number, padding = 0) {
-  return x >= frame.x - padding && y >= frame.y - padding &&
-    x <= frame.x + frame.width + padding && y <= frame.y + frame.height + padding;
-}
+type SelectionHitTarget = {
+  node: SceneNode;
+  target: SelectionTarget;
+  groups: GroupNode[];
+};
 
-function textContains(node: TextNode, x: number, y: number, padding: number) {
-  return node.text.lines.some((line) =>
-    line.fragments.some((fragment) => contains(fragment.frame, x, y, padding)),
-  ) || contains(node.frame, x, y, padding);
-}
-
-export function createHitTest(scene: SceneIR, editor?: WorkEditorState) {
+/**
+ * Build the same logical selection targets used by pointer hit testing.
+ * Keeping this list shared with snapping prevents a cluster or a grouped
+ * text owner from receiving a different geometry in the editor overlay.
+ */
+export function selectionHitTargets(
+  scene: SceneIR,
+  editor?: WorkEditorState,
+  clusters = textClusterMap(scene, editor?.clusters),
+): SelectionHitTarget[] {
   const nodes = nodeMap(scene);
-  const clusters = textClusterMap(scene, editor?.clusters);
   const root = rootId(scene);
   const entries = drawEntries(scene);
   const groupContents = new Map<string, string[]>();
@@ -115,7 +139,7 @@ export function createHitTest(scene: SceneIR, editor?: WorkEditorState) {
   const lockedAssets = new Set(scene.assets.filter(
     (asset) => asset.bakedEffects.includes('full-page-composite'),
   ).map((asset) => asset.id));
-  const targets = entries.reverse().flatMap(({ nodeId, ancestors }) => {
+  return entries.reverse().flatMap(({ nodeId, ancestors }) => {
     const node = nodes.get(nodeId);
     if (!node || node.kind === 'group' || node.kind === 'table') return [];
     const groups = ancestors.map((id) => nodes.get(id)).filter(
@@ -140,6 +164,21 @@ export function createHitTest(scene: SceneIR, editor?: WorkEditorState) {
     };
     return [{ node, target, groups }];
   });
+}
+
+function contains(frame: Rect, x: number, y: number, padding = 0) {
+  return x >= frame.x - padding && y >= frame.y - padding &&
+    x <= frame.x + frame.width + padding && y <= frame.y + frame.height + padding;
+}
+
+function textContains(node: TextNode, x: number, y: number, padding: number) {
+  return node.text.lines.some((line) =>
+    line.fragments.some((fragment) => contains(fragment.frame, x, y, padding)),
+  ) || contains(node.frame, x, y, padding);
+}
+
+export function createHitTest(scene: SceneIR, editor?: WorkEditorState) {
+  const targets = selectionHitTargets(scene, editor);
 
   return (x: number, y: number, scale: number): SelectionTarget | null => {
     if (x < 0 || y < 0 || x > scene.page.width || y > scene.page.height) return null;
@@ -161,10 +200,15 @@ export function hitsSelectionEdge(frame: Rect, x: number, y: number, tolerance: 
   return contains(frame, x, y, tolerance) && !contains(frame, x, y, -tolerance);
 }
 
-export function selectionBounds(scene: SceneIR, target: SelectionTarget, editor: WorkEditorState): Rect | null {
+export function selectionBounds(
+  scene: SceneIR,
+  target: SelectionTarget,
+  editor: WorkEditorState,
+  clusters?: Map<string, TextCluster>,
+): Rect | null {
   if (target.memberNodeIds.length > 1) {
-    const cluster = textClusterMap(scene, editor.clusters).get(target.nodeId);
-    if (cluster?.id === target.clusterId) return cluster.frame;
+    const cluster = (clusters ?? textClusterMap(scene, editor.clusters)).get(target.nodeId);
+    if (cluster?.id === target.clusterId) return editor.clusters[cluster.id]?.layout.box ?? cluster.layoutFrame;
   }
   const node = scene.nodes.find((item) => item.id === target.selectionRootId) ||
     scene.nodes.find((item) => item.id === target.nodeId);
@@ -173,7 +217,7 @@ export function selectionBounds(scene: SceneIR, target: SelectionTarget, editor:
   return node.frame;
 }
 
-function descendants(scene: SceneIR, root: string) {
+export function descendants(scene: SceneIR, root: string) {
   const children = new Map<string, string[]>();
   const stack: string[] = [];
   for (const op of scene.paintOps) {

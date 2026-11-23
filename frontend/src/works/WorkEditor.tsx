@@ -22,6 +22,7 @@ import {
   translateTextLayouts,
   type SelectionTarget,
   type EditTarget,
+  type DrawingGuide,
   type TextAlign,
   type WorkEditorState,
 } from './scene-edit';
@@ -315,6 +316,25 @@ export function WorkEditor({ workId }: { workId: string }) {
     });
   }
 
+  function updatePageEditor(update: Partial<WorkEditorState>) {
+    setPage((current) => current?.id === page?.id && current
+      ? { ...current, editor: { ...current.editor, ...update } }
+      : current);
+  }
+
+  function updateGuides(guides: DrawingGuide[]) {
+    updatePageEditor({ guides: guides.length ? guides : undefined });
+  }
+
+  function addGuide(axis: DrawingGuide['axis']) {
+    if (!page) return;
+    const extent = axis === 'x' ? page.scene.page.width : page.scene.page.height;
+    const current = page.editor.guides ?? [];
+    const position = extent / 2;
+    if (current.some((guide) => guide.axis === axis && guide.position === position)) return;
+    updateGuides([...current, { id: crypto.randomUUID(), axis, position }]);
+  }
+
   function updateCluster(target: EditTarget, nextText: string, caretOffset: number) {
     const current = pageRef.current;
     if (!current) return;
@@ -471,7 +491,39 @@ export function WorkEditor({ workId }: { workId: string }) {
           <ol>{work.pages.map((item) => <li key={item.id}><button className={activePageId === item.id ? 'selected' : ''} onClick={() => void selectPage(item.id)}><span>{String(item.position).padStart(2, '0')}</span><FileText size={15} /><strong>{item.title || `第 ${item.position} 页`}</strong></button></li>)}</ol>
         </aside>
         <section className="work-page-area" aria-label="页面预览">
-          <div className="work-page-toolbar"><span>{page ? `第 ${page.position} 页 · ${page.title}` : '加载页面'}</span>{page && <span>{page.scene.page.width} × {page.scene.page.height} px</span>}</div>
+          <div className="work-page-toolbar">
+            <span className="work-page-title">{page ? `第 ${page.position} 页 · ${page.title}` : '加载页面'}</span>
+            {page && (
+              <>
+                <details className="work-snap-settings" onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+                }}>
+                  <summary>吸附与参考线</summary>
+                  <div className="work-snap-options">
+                    <label><input type="checkbox" checked={page.editor.snappingEnabled !== false}
+                      onChange={(event) => updatePageEditor({ snappingEnabled: event.target.checked })} />智能吸附</label>
+                    <label><input type="checkbox" checked={page.editor.grid?.enabled ?? false}
+                      onChange={(event) => updatePageEditor({ grid: { spacing: 20, ...page.editor.grid, enabled: event.target.checked } })} />吸附到网格</label>
+                    <label><input type="checkbox" checked={page.editor.grid?.visible ?? false}
+                      onChange={(event) => updatePageEditor({ grid: { enabled: page.editor.grid?.enabled ?? false, spacing: page.editor.grid?.spacing ?? 20, visible: event.target.checked } })} />显示网格</label>
+                    <label className="work-grid-spacing">网格间距
+                      <select value={page.editor.grid?.spacing ?? 20}
+                        onChange={(event) => updatePageEditor({ grid: { enabled: page.editor.grid?.enabled ?? false, visible: page.editor.grid?.visible ?? false, spacing: Number(event.target.value) } })}>
+                        {[8, 10, 16, 20, 24, 32, 40].map((spacing) => <option key={spacing} value={spacing}>{spacing} px</option>)}
+                      </select>
+                    </label>
+                    <div className="work-guide-actions">
+                      <button type="button" onClick={() => addGuide('x')}>添加垂直参考线</button>
+                      <button type="button" onClick={() => addGuide('y')}>添加水平参考线</button>
+                    </div>
+                    {page.editor.guides?.length ? <button type="button" onClick={() => updateGuides([])}>清除参考线</button> : null}
+                    <small>拖动时按住 Alt 关闭吸附，按住 Shift 锁定方向</small>
+                  </div>
+                </details>
+                <span className="work-page-size">{page.scene.page.width} × {page.scene.page.height} px</span>
+              </>
+            )}
+          </div>
           {page ? (
             <SceneCanvas
               key={page.id}
@@ -485,6 +537,7 @@ export function WorkEditor({ workId }: { workId: string }) {
               onEditStart={setEditingTarget}
               onEditEnd={() => setEditingTarget(null)}
               onMove={moveSelection}
+              onGuidesChange={updateGuides}
               onTextChange={updateCluster}
             />
           ) : <div className="work-page-placeholder"><LoaderCircle className="spin" size={20} /></div>}

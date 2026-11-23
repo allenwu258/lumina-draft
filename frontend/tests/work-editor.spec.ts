@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
+import type { WorkEditorState } from '../src/works/scene-edit';
 
 function editableScene(sourceText = '纵横家思想') {
   const style = {
@@ -740,4 +741,216 @@ test('keeps Canvas text visible and preserves visual line breaks in a shared tex
   const reopenedEditor = page.getByRole('textbox', { name: '文字内容' });
   await expect.poll(() => reopenedEditor.evaluate((element) => (element as HTMLElement).innerText))
     .toBe('是：已完成\n否：修订计划');
+});
+
+test('snaps dragged selections to nearby objects and lets Alt bypass snapping', async ({ page }) => {
+  const scene = editableScene();
+  const target = {
+    id: 'snap-target',
+    sourcePath: 'main/snap-target',
+    kind: 'shape' as const,
+    frame: { x: 520, y: 100, width: 100, height: 100 },
+    fill: '#dce7f4',
+    radii: [0, 0, 0, 0],
+    borders: [0, 1, 2, 3].map(() => ({ width: 0, color: '#000000', style: 'none' })),
+    shadows: [],
+  };
+  scene.nodes.push(target);
+  scene.paintOps.splice(scene.paintOps.length - 1, 0, { op: 'draw', nodeId: target.id });
+
+  const work = {
+    id: 'snap-work',
+    name: '吸附测试',
+    type: 'presentation',
+    revision: 1,
+    page_count: 1,
+    pages: [{ id: 'snap-page-1', position: 1, title: '吸附' }],
+    latest_export: null,
+  };
+  await page.route('**/api/v1/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && path === '/api/v1/works/snap-work')
+      return route.fulfill({ json: work });
+    if (request.method() === 'GET' && path === '/api/v1/works/snap-work/pages/snap-page-1')
+      return route.fulfill({ json: { ...work.pages[0], scene_hash: 's'.repeat(64), scene, editor: { version: 2, text: {}, clusters: {} } } });
+    if (request.method() === 'PUT' && path === '/api/v1/works/snap-work/pages/snap-page-1')
+      return route.fulfill({ json: { work_revision: 2, page_id: 'snap-page-1', scene_hash: 't'.repeat(64), editor: { version: 2, text: {}, clusters: {} }, saved_at: new Date().toISOString() } });
+    throw new Error(`Unexpected request: ${request.method()} ${path}`);
+  });
+
+  await page.goto('/edit/snap-work');
+  const host = page.locator('.work-canvas-host');
+  await expect(host.locator('canvas')).toBeVisible();
+  const bounds = await host.boundingBox();
+  expect(bounds).not.toBeNull();
+  const scale = bounds!.width / 800;
+  const point = (x: number, y: number) => ({ x: bounds!.x + x * scale, y: bounds!.y + y * scale });
+  const selection = page.getByTestId('scene-selection');
+  const selectionPoint = point(150, 120);
+  await page.mouse.click(selectionPoint.x, selectionPoint.y);
+  const initial = await selection.boundingBox();
+  expect(initial).not.toBeNull();
+  const start = point(300, 160);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(start.x + 37 * scale, start.y);
+  const objectLine = page.locator('.scene-snap-line.vertical[data-snap-source="object"]');
+  await expect(objectLine).toBeVisible();
+  await page.keyboard.down('Alt');
+  await expect(page.getByTestId('scene-snap-line')).toHaveCount(0);
+  await page.keyboard.up('Alt');
+  await expect(objectLine).toBeVisible();
+  await page.mouse.move(start.x + 34.5 * scale, start.y);
+  await expect(page.locator('.scene-snap-line.vertical')).toBeVisible();
+  await expect.poll(async () => (await selection.boundingBox())!.x).toBeCloseTo(initial!.x + 40 * scale, 0);
+  await page.mouse.move(start.x + 29 * scale, start.y);
+  await expect(page.locator('.scene-snap-line.vertical')).toHaveCount(0);
+  await expect.poll(async () => (await selection.boundingBox())!.x).toBeCloseTo(initial!.x + 29 * scale, 0);
+  await page.mouse.move(start.x + 37 * scale, start.y);
+  await expect(page.locator('.scene-snap-line.vertical')).toBeVisible();
+  await page.mouse.up();
+  const snapped = await selection.boundingBox();
+  expect(snapped).not.toBeNull();
+  expect(snapped!.x).toBeCloseTo(initial!.x + 40 * scale, 0);
+  await expect(page.getByTestId('scene-snap-line')).toHaveCount(0);
+
+  const secondStart = point(300 + 40, 160);
+  await page.mouse.move(secondStart.x, secondStart.y);
+  await page.mouse.down();
+  await page.keyboard.down('Alt');
+  await page.mouse.move(secondStart.x + 34 * scale, secondStart.y);
+  await expect(page.getByTestId('scene-snap-line')).toHaveCount(0);
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  const unsnapped = await selection.boundingBox();
+  expect(unsnapped).not.toBeNull();
+  expect(unsnapped!.x).toBeCloseTo(snapped!.x + 34 * scale, 0);
+
+  const centerStart = point(194 + 180, 160);
+  await page.mouse.move(centerStart.x, centerStart.y);
+  await page.mouse.down();
+  await page.mouse.move(centerStart.x + 21 * scale, centerStart.y);
+  await expect(page.locator('.scene-snap-line[data-snap-source="page"]').first()).toBeVisible();
+  await page.mouse.up();
+  const pageCentered = await selection.boundingBox();
+  expect(pageCentered).not.toBeNull();
+  expect((pageCentered!.x - bounds!.x) / scale).toBeCloseTo(220, 0);
+});
+
+test('positions objects at equal gaps, on a guide, and on a grid and reopens the saved page', async ({ page }) => {
+  let scene = editableScene() as unknown as SceneIR;
+  scene.nodes = scene.nodes.filter(({ id }) => id === 'root');
+  scene.paintOps = [{ op: 'begin', nodeId: 'root' }];
+  scene.textInventory = [];
+  for (const [id, x, width] of [['before', 100, 50], ['moving', 230, 40], ['after', 400, 75]] as const) {
+    scene.nodes.push({
+      id, sourcePath: `main/${id}`, kind: 'shape', frame: { x, y: 100, width, height: 40 },
+      fill: '#315574', radii: [0, 0, 0, 0],
+      borders: Array.from({ length: 4 }, () => ({ width: 0, color: '#000000', style: 'none' })), shadows: [],
+    });
+    scene.paintOps.push({ op: 'draw', nodeId: id });
+  }
+  scene.paintOps.push({ op: 'end', nodeId: 'root' });
+
+  let editor: WorkEditorState = { version: 2, text: {}, clusters: {} };
+  let revision = 1;
+  const descriptor = { id: 'snap-page', position: 1, title: '布局' };
+  await page.route('**/api/v1/works/layout-snap**', async (route) => {
+    const request = route.request();
+    if (request.method() === 'PUT') {
+      const body = request.postDataJSON() as { base_revision: number; scene: SceneIR; editor: WorkEditorState };
+      expect(body.base_revision).toBe(revision);
+      scene = body.scene;
+      editor = body.editor;
+      revision++;
+      return route.fulfill({ json: {
+        work_revision: revision, page_id: descriptor.id,
+        scene_hash: 'e'.repeat(64), editor, saved_at: new Date().toISOString(),
+      } });
+    }
+    if (new URL(request.url()).pathname.endsWith('/layout-snap')) {
+      return route.fulfill({ json: {
+        id: 'layout-snap', name: '拖动吸附', type: 'presentation', revision,
+        page_count: 1, pages: [descriptor], latest_export: null,
+      } });
+    }
+    return route.fulfill({ json: { ...descriptor, scene_hash: 'e'.repeat(64), scene, editor } });
+  });
+
+  await page.goto('/edit/layout-snap');
+  const canvas = page.getByLabel('作品页面预览');
+  await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) =>
+    element.getContext('2d')!.getImageData(1, 1, 1, 1).data[3],
+  )).toBe(255);
+  const bounds = (await canvas.boundingBox())!;
+  const scale = bounds.width / 800;
+  const moveTo = (x: number, y: number) => page.mouse.move(bounds.x + x * scale, bounds.y + y * scale);
+  const selection = page.getByTestId('scene-selection');
+  const selectionX = async () => ((await selection.boundingBox())!.x - bounds.x) / scale;
+  const settings = page.getByText('吸附与参考线', { exact: true });
+  const snapLines = (source: string) => page.locator(`[data-snap-source="${source}"]`);
+  const guide = page.getByTestId('scene-drawing-guide');
+
+  await moveTo(248, 120);
+  await page.mouse.down();
+  await page.keyboard.down('Shift');
+  await moveTo(270, 132);
+  await expect(snapLines('spacing')).toHaveCount(2);
+  await expect.poll(selectionX).toBeCloseTo(255, 1);
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  expect(((await selection.boundingBox())!.y - bounds.y) / scale).toBeCloseTo(100, 1);
+
+  await settings.click();
+  await page.getByLabel('智能吸附').uncheck();
+  await page.getByRole('button', { name: '添加垂直参考线' }).click();
+  await expect(guide).toHaveCount(1);
+  await moveTo(400, 60);
+  await page.mouse.down();
+  await moveTo(560, 60);
+  await page.mouse.up();
+  await expect.poll(async () => ((await guide.boundingBox())!.x + 0.5 - bounds.x) / scale).toBeCloseTo(560, 1);
+
+  await moveTo(275, 120);
+  await page.mouse.down();
+  await moveTo(537, 120);
+  await expect(snapLines('guide')).toHaveCount(1);
+  await expect.poll(selectionX).toBeCloseTo(520, 1);
+  await page.mouse.up();
+
+  await settings.click();
+  await page.getByLabel('显示网格').check();
+  await expect(page.locator('.scene-grid-overlay')).toBeVisible();
+  await expect(page.getByLabel('吸附到网格')).not.toBeChecked();
+  await page.getByLabel('吸附到网格').check();
+  await page.getByLabel('显示网格').uncheck();
+  await expect(page.locator('.scene-grid-overlay')).toHaveCount(0);
+
+  await moveTo(535, 120);
+  await page.mouse.down();
+  await moveTo(598, 120);
+  await expect(snapLines('grid').first()).toBeVisible();
+  await expect.poll(selectionX).toBeCloseTo(580, 1);
+  await page.mouse.up();
+  expect(await selectionX()).toBeCloseTo(580, 1);
+  await expect(page.getByTestId('scene-snap-line')).toHaveCount(0);
+
+  const save = page.getByRole('button', { name: '保存', exact: true });
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(scene.nodes.find(({ id }) => id === 'moving')?.frame).toEqual({ x: 580, y: 100, width: 40, height: 40 });
+  expect(editor.guides).toEqual([{ id: expect.any(String), axis: 'x', position: expect.closeTo(560, 1) }]);
+  expect(editor.grid).toEqual({ visible: false, enabled: true, spacing: 20 });
+
+  await page.reload();
+  await expect(guide).toHaveCount(1);
+  await settings.click();
+  await expect(page.getByLabel('智能吸附')).not.toBeChecked();
+  await expect(page.getByLabel('吸附到网格')).toBeChecked();
+  await moveTo(560, 60);
+  await page.mouse.down();
+  await moveTo(820, 60);
+  await page.mouse.up();
+  await expect(guide).toHaveCount(0);
 });

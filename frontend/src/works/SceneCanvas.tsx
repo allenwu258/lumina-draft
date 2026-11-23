@@ -5,7 +5,7 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import { SceneRenderer, decodeAsset } from '@lumina/scene-renderer';
-import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
+import type { Rect, SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
 import { fitCanvas } from '../scene/fitCanvas';
 import { editableNodeText, findTextCluster, textClusterMap } from './text-cluster';
 import {
@@ -24,9 +24,18 @@ import {
   translateScene,
   translateSceneNodes,
   type EditTarget,
+  type DrawingGuide,
   type SelectionTarget,
   type WorkEditorState,
 } from './scene-edit';
+import {
+  buildSnapTargets,
+  resolveSnap,
+  type SnapAxis,
+  type SnapLine,
+  type SnapState,
+  type SnapTargets,
+} from './scene-snap';
 
 function editableContent(node: Node): string {
   let value = '';
@@ -174,6 +183,7 @@ type Props = {
   onEditStart: (target: EditTarget) => void;
   onEditEnd: () => void;
   onMove: (target: SelectionTarget, dx: number, dy: number) => void;
+  onGuidesChange: (guides: DrawingGuide[]) => void;
   onTextChange: (target: EditTarget, sourceText: string, caretOffset: number) => void;
 };
 
@@ -188,6 +198,7 @@ export function SceneCanvas({
   onEditStart,
   onEditEnd,
   onMove,
+  onGuidesChange,
   onTextChange,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
@@ -200,10 +211,23 @@ export function SceneCanvas({
     target: SelectionTarget;
     startClientX: number;
     startClientY: number;
+    lastClientX: number;
+    lastClientY: number;
     scale: number;
     threshold: number;
     moved: boolean;
     editOnRelease: boolean;
+    snapRadiusMultiplier: number;
+    frame: Rect;
+    snapTargets: SnapTargets | null;
+    snapState: SnapState;
+    axis: SnapAxis | null;
+  } | null>(null);
+  const guideDrag = useRef<{
+    pointerId: number;
+    guideId: string;
+    axis: 'x' | 'y';
+    offset: number;
   } | null>(null);
   const textInput = useRef<HTMLTextAreaElement | HTMLDivElement>(null);
   const initializedClusterEditorKey = useRef<string | null>(null);
@@ -212,8 +236,15 @@ export function SceneCanvas({
   const [scale, setScale] = useState(1);
   const [error, setError] = useState('');
   const [hovered, setHovered] = useState<SelectionTarget | null>(null);
+  const [hoveredGuideAxis, setHoveredGuideAxis] = useState<'x' | 'y' | null>(null);
   const [pressed, setPressed] = useState(false);
-  const [preview, setPreview] = useState<{ target: SelectionTarget; dx: number; dy: number } | null>(null);
+  const [preview, setPreview] = useState<{
+    target: SelectionTarget;
+    dx: number;
+    dy: number;
+    lines: SnapLine[];
+  } | null>(null);
+  const [guidePreview, setGuidePreview] = useState<DrawingGuide | null>(null);
   const hitTest = useMemo(() => createHitTest(scene, editor), [scene, editor]);
   const renderedScene = useMemo(() => preview
     ? preview.target.memberNodeIds.length > 1
@@ -354,14 +385,45 @@ export function SceneCanvas({
     setPreview(null);
   }, []);
 
-  useEffect(() => {
-    window.addEventListener('blur', clearPress);
-    return () => window.removeEventListener('blur', clearPress);
-  }, [clearPress]);
+  const clearGuideDrag = useCallback(() => {
+    const active = guideDrag.current;
+    if (!active) return;
+    guideDrag.current = null;
+    const element = host.current;
+    if (element?.hasPointerCapture(active.pointerId)) element.releasePointerCapture(active.pointerId);
+    setGuidePreview(null);
+    setHoveredGuideAxis(null);
+  }, []);
 
-  function point(event: ReactPointerEvent<HTMLDivElement>) {
+  useEffect(() => {
+    const clearGesture = () => {
+      clearPress();
+      clearGuideDrag();
+    };
+    window.addEventListener('blur', clearGesture);
+    return () => window.removeEventListener('blur', clearGesture);
+  }, [clearPress, clearGuideDrag]);
+
+  useLayoutEffect(() => {
+    clearPress();
+    clearGuideDrag();
+  }, [scale, clearPress, clearGuideDrag]);
+
+  function point(event: { clientX: number; clientY: number }) {
     const bounds = canvas.current!.getBoundingClientRect();
     return { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale };
+  }
+
+  function guideAt(position: { x: number; y: number }) {
+    let nearest: DrawingGuide | undefined;
+    let distance = 4 / scale;
+    for (const guide of editor.guides ?? []) {
+      const gap = Math.abs(position[guide.axis] - guide.position);
+      if (gap > distance) continue;
+      distance = gap;
+      nearest = guide;
+    }
+    return nearest;
   }
 
   function targetAt(position: { x: number; y: number }) {
@@ -380,33 +442,63 @@ export function SceneCanvas({
   }
 
   function pointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || !event.isPrimary || press.current || loadedPage.current !== pageId) return;
-    const { target, onEdge } = targetAt(point(event));
+    if (event.button !== 0 || !event.isPrimary || press.current || guideDrag.current || loadedPage.current !== pageId) return;
+    const position = point(event);
+    const guide = !editingTarget && guideAt(position);
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
+    if (guide) {
+      guideDrag.current = {
+        pointerId: event.pointerId, guideId: guide.id, axis: guide.axis, offset: guide.position - position[guide.axis],
+      };
+      setGuidePreview(guide);
+      setHovered(null);
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    const { target, onEdge } = targetAt(position);
     if (editingTarget) onEditEnd();
     updateHovered(event.pointerType === 'touch' ? null : target);
     onSelect(target);
     if (!target || target.locked) return;
+    const frame = selectionBounds(scene, target, editor);
+    if (!frame) return;
+    setHoveredGuideAxis(null);
     press.current = {
       pointerId: event.pointerId,
       target,
       startClientX: event.clientX,
       startClientY: event.clientY,
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
       scale,
       threshold: event.pointerType === 'touch' ? 8 : 5,
       moved: false,
       editOnRelease: !onEdge && !editingTarget && target.textNodeId === target.nodeId &&
         sameSelection(target, selected),
+      snapRadiusMultiplier: event.pointerType === 'touch' ? 1.6 : 1,
+      frame,
+      snapTargets: null,
+      snapState: { x: null, y: null },
+      axis: null,
     };
     setPressed(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function pointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const activeGuide = guideDrag.current;
+    if (activeGuide?.pointerId === event.pointerId) {
+      const position = point(event)[activeGuide.axis] + activeGuide.offset;
+      setGuidePreview({ id: activeGuide.guideId, axis: activeGuide.axis, position });
+      return;
+    }
     if (!press.current) {
       if (event.pointerType !== 'touch' && !editingTarget && loadedPage.current === pageId) {
-        updateHovered(targetAt(point(event)).target);
+        const position = point(event);
+        const guide = guideAt(position);
+        setHoveredGuideAxis(guide?.axis ?? null);
+        updateHovered(guide ? null : targetAt(position).target);
       }
       return;
     }
@@ -416,18 +508,61 @@ export function SceneCanvas({
     const dy = event.clientY - active.startClientY;
     if (!active.moved && Math.hypot(dx, dy) < active.threshold) return;
     active.moved = true;
-    setPreview({ target: active.target, dx: dx / active.scale, dy: dy / active.scale });
+    updateDragPreview(active, event.clientX, event.clientY, event.altKey, event.shiftKey);
+  }
+
+  function dragPosition(
+    active: NonNullable<typeof press.current>,
+    clientX: number,
+    clientY: number,
+    altKey: boolean,
+    shiftKey: boolean,
+  ) {
+    const rawDx = (clientX - active.startClientX) / active.scale;
+    const rawDy = (clientY - active.startClientY) / active.scale;
+    active.axis = shiftKey ? active.axis ?? (Math.abs(rawDx) >= Math.abs(rawDy) ? 'x' : 'y') : null;
+    if (!altKey) active.snapTargets ??= buildSnapTargets(scene, editor, active.target);
+    return resolveSnap(active.frame, rawDx, rawDy, active.scale, active.snapTargets, active.snapState, {
+      bypass: altKey, radiusMultiplier: active.snapRadiusMultiplier, axis: active.axis,
+    });
+  }
+
+  function updateDragPreview(
+    active: NonNullable<typeof press.current>,
+    clientX: number,
+    clientY: number,
+    altKey: boolean,
+    shiftKey: boolean,
+  ) {
+    active.lastClientX = clientX;
+    active.lastClientY = clientY;
+    const snap = dragPosition(active, clientX, clientY, altKey, shiftKey);
+    active.snapState = snap.state;
+    setPreview({ target: active.target, dx: snap.dx, dy: snap.dy, lines: snap.lines });
   }
 
   function pointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const activeGuide = guideDrag.current;
+    if (activeGuide?.pointerId === event.pointerId) {
+      const position = point(event)[activeGuide.axis] + activeGuide.offset;
+      const extent = activeGuide.axis === 'x' ? scene.page.width : scene.page.height;
+      const guides = (editor.guides || []).flatMap((guide) => {
+        if (guide.id !== activeGuide.guideId) return [guide];
+        return position < 0 || position > extent ? [] : [{ ...guide, position }];
+      });
+      clearGuideDrag();
+      onGuidesChange(guides);
+      return;
+    }
     const active = press.current;
     if (active?.pointerId !== event.pointerId) return;
-    clearPress();
     const dx = event.clientX - active.startClientX;
     const dy = event.clientY - active.startClientY;
     const position = point(event);
+    clearPress();
     if (active.moved || Math.hypot(dx, dy) >= active.threshold) {
-      if (dx || dy) onMove(active.target, dx / active.scale, dy / active.scale);
+      const snap = dragPosition(active, event.clientX, event.clientY, event.altKey, event.shiftKey);
+      if (snap.dx || snap.dy) onMove(active.target, snap.dx, snap.dy);
       const withinPage = position.x >= 0 && position.y >= 0 &&
         position.x <= scene.page.width && position.y <= scene.page.height;
       updateHovered(withinPage && event.pointerType !== 'touch' ? active.target : null);
@@ -450,18 +585,36 @@ export function SceneCanvas({
   }
 
   function pointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    if (guideDrag.current?.pointerId === event.pointerId) {
+      clearGuideDrag();
+      return;
+    }
     if (press.current?.pointerId !== event.pointerId) return;
     clearPress();
     setHovered(null);
   }
 
   function pointerLeave() {
-    if (!press.current) setHovered(null);
+    if (!press.current && !guideDrag.current) {
+      setHovered(null);
+      setHoveredGuideAxis(null);
+    }
   }
 
   function keyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (editingTarget || event.target !== event.currentTarget) return;
+    if (event.target !== event.currentTarget) return;
+    if ((event.key === 'Alt' || event.key === 'Shift') && press.current?.moved) {
+      event.preventDefault();
+      updateDragPreview(press.current, press.current.lastClientX, press.current.lastClientY, event.altKey, event.shiftKey);
+      return;
+    }
+    if (editingTarget) return;
     if (event.key === 'Escape') {
+      if (guideDrag.current) {
+        event.preventDefault();
+        clearGuideDrag();
+        return;
+      }
       if (press.current) {
         event.preventDefault();
         clearPress();
@@ -500,19 +653,24 @@ export function SceneCanvas({
     onMove(selected, delta.x, delta.y);
   }
 
+  function keyUp(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if ((event.key === 'Alt' || event.key === 'Shift') && press.current?.moved) {
+      event.preventDefault();
+      updateDragPreview(press.current, press.current.lastClientX, press.current.lastClientY, event.altKey, event.shiftKey);
+    }
+  }
+
   const selectionFrame = selected ? selectionBounds(scene, selected, editor) : null;
   const hoverFrame = hovered && !pressed && !editingTarget && !sameSelection(hovered, selected)
     ? selectionBounds(scene, hovered, editor)
     : null;
-  const cursor = editingTarget
-    ? 'default'
-    : pressed
-      ? 'grabbing'
-      : hovered?.locked
-        ? 'not-allowed'
-        : hovered
-          ? 'grab'
-          : 'default';
+  const guideAxis = guidePreview?.axis ?? hoveredGuideAxis;
+  let cursor = 'default';
+  if (!editingTarget) {
+    if (pressed) cursor = 'grabbing';
+    else if (guideAxis) cursor = guideAxis === 'x' ? 'ew-resize' : 'ns-resize';
+    else if (hovered) cursor = hovered.locked ? 'not-allowed' : 'grab';
+  }
 
   return (
     <div className="work-canvas-stage" onPointerDown={(event) => {
@@ -528,7 +686,7 @@ export function SceneCanvas({
         tabIndex={0}
         aria-label="作品编辑画布"
         role="group"
-        data-gesture={preview ? 'dragging' : pressed ? 'pressed' : undefined}
+        data-gesture={guidePreview ? 'dragging-guide' : preview ? 'dragging' : pressed ? 'pressed' : undefined}
         style={{ '--page-ratio': ratio, cursor } as CSSProperties}
         onPointerDown={pointerDown}
         onPointerMove={pointerMove}
@@ -537,8 +695,36 @@ export function SceneCanvas({
         onLostPointerCapture={pointerCancel}
         onPointerLeave={pointerLeave}
         onKeyDown={keyDown}
+        onKeyUp={keyUp}
       >
         <canvas ref={canvas} aria-label="作品页面预览" />
+        {editor.grid?.visible && (
+          <div
+            className="scene-grid-overlay"
+            aria-hidden="true"
+            style={{
+              backgroundSize: `${editor.grid.spacing * scale}px ${editor.grid.spacing * scale}px`,
+            }}
+          />
+        )}
+        {(editor.guides ?? []).map((guide) => {
+          const position = guidePreview?.id === guide.id ? guidePreview.position : guide.position;
+          const limit = guide.axis === 'x' ? scene.page.width : scene.page.height;
+          if (position < 0 || position > limit) return null;
+          return (
+            <span
+              key={guide.id}
+              className={`scene-drawing-guide ${guide.axis === 'x' ? 'vertical' : 'horizontal'}`}
+              data-testid="scene-drawing-guide"
+              data-guide-id={guide.id}
+              role="img"
+              aria-label={`${guide.axis === 'x' ? '垂直' : '水平'}参考线，拖动可调整，拖出页面可删除`}
+              style={guide.axis === 'x'
+                ? { left: position * scale, top: 0, height: '100%' }
+                : { top: position * scale, left: 0, width: '100%' }}
+            />
+          );
+        })}
         {hoverFrame && (
           <div
             className={`scene-hover ${hovered?.locked ? 'locked' : ''}`}
@@ -546,6 +732,18 @@ export function SceneCanvas({
             style={{ left: hoverFrame.x * scale, top: hoverFrame.y * scale, width: hoverFrame.width * scale, height: hoverFrame.height * scale }}
           />
         )}
+        {preview?.lines.map((line) => (
+          <span
+            key={`${line.axis}:${line.key}`}
+            className={`scene-snap-line ${line.axis === 'x' ? 'vertical' : 'horizontal'}`}
+            data-testid="scene-snap-line"
+            data-snap-source={line.source}
+            aria-hidden="true"
+            style={line.axis === 'x'
+              ? { left: line.position * scale, top: line.start * scale, height: Math.max(1, (line.end - line.start) * scale) }
+              : { left: line.start * scale, top: line.position * scale, width: Math.max(1, (line.end - line.start) * scale) }}
+          />
+        ))}
         {selectionFrame && !editingTarget && (
           <div
             className={`scene-selection ${selected?.locked ? 'locked' : ''}`}
