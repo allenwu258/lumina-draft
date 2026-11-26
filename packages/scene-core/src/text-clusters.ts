@@ -48,7 +48,13 @@ const union = (left: Rect, right: Rect): Rect => {
 const clusterId = (ownerId: string, memberNodeIds: string[]) =>
   `text-cluster:${ownerId}:${memberNodeIds.join(',')}`;
 
+export function hasEditorText(node: TextNode) {
+  const runs = node.text.paragraphs[0]?.runs;
+  return node.text.paragraphs.length === 1 && runs?.length === 1 && runs[0].id === `${node.id}_layout_run`;
+}
+
 export function visibleText(node: TextNode) {
+  if (hasEditorText(node)) return node.text.sourceText;
   const fragments = node.text.lines.flatMap((line) => line.fragments)
     .filter((fragment) => fragment.displayText.length > 0);
   if (!fragments.length) return node.text.sourceText;

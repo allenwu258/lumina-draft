@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
+  Ref,
 } from 'react';
 import { SceneRenderer, decodeAsset } from '@lumina/scene-renderer';
 import type { Rect, SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
@@ -36,6 +37,8 @@ import {
   type SnapState,
   type SnapTargets,
 } from './scene-snap';
+import { editPageText } from './work-text-edit';
+import type { HistoryDirection, PageContent, TextSelection } from './work-history';
 
 function editableContent(node: Node): string {
   let value = '';
@@ -58,70 +61,52 @@ function editableContent(node: Node): string {
   return value;
 }
 
-function editableSelectionOffset(root: HTMLElement) {
+type TextInput = HTMLTextAreaElement | HTMLDivElement;
+
+function inputSelection(root: TextInput): TextSelection | null {
+  if (root instanceof HTMLTextAreaElement) {
+    const { selectionStart: start, selectionEnd: end, selectionDirection } = root;
+    return selectionDirection === 'backward' ? { anchor: end, focus: start } : { anchor: start, focus: end };
+  }
   const selection = window.getSelection();
-  if (!selection?.anchorNode || !root.contains(selection.anchorNode)) return null;
-  const range = document.createRange();
-  range.selectNodeContents(root);
-  range.setEnd(selection.anchorNode, selection.anchorOffset);
-  return editableContent(range.cloneContents()).length;
+  if (!selection?.anchorNode || !selection.focusNode ||
+      !root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return null;
+  const offset = (node: Node, boundary: number) => {
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    range.setEnd(node, boundary);
+    return editableContent(range.cloneContents()).length;
+  };
+  return { anchor: offset(selection.anchorNode, selection.anchorOffset), focus: offset(selection.focusNode, selection.focusOffset) };
 }
 
-function setEditableCaret(root: HTMLElement, offset: number) {
-  let remaining = Math.max(0, offset);
-  const last = { node: null as Text | null };
-  const setCaret = (node: Node, position: number) => {
-    const range = document.createRange();
-    range.setStart(node, position);
-    range.collapse(true);
-    const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
-  };
-  const visit = (parent: Node): boolean => {
-    for (const node of Array.from(parent.childNodes)) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const text = node as Text;
-        last.node = text;
-        if (remaining <= text.length) {
-          setCaret(text, remaining);
-          return true;
-        }
-        remaining -= text.length;
+// Restored contentEditable DOM consists of text spans and explicit line breaks.
+function setInputSelection(root: TextInput, selection: TextSelection) {
+  const { anchor, focus } = selection;
+  if (root instanceof HTMLTextAreaElement) {
+    root.setSelectionRange(Math.min(anchor, focus), Math.max(anchor, focus), anchor > focus ? 'backward' : 'forward');
+    return;
+  }
+  function boundary(offset: number): [Node, number] {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let remaining = Math.max(0, offset);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node instanceof Text) {
+        if (remaining <= node.length) return [node, remaining];
+        remaining -= node.length;
       } else if (node instanceof HTMLBRElement) {
-        if (remaining === 0) {
-          const range = document.createRange();
-          range.setStartBefore(node);
-          range.collapse(true);
-          const selection = window.getSelection();
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-          return true;
-        }
-        remaining -= 1;
-        if (remaining === 0) {
-          const range = document.createRange();
-          range.setStartAfter(node);
-          range.collapse(true);
-          const selection = window.getSelection();
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-          return true;
-        }
-      } else if (visit(node)) {
-        return true;
+        const parent = node.parentNode!;
+        const index = Array.from(parent.childNodes).indexOf(node);
+        if (remaining <= 1) return [parent, index + remaining];
+        remaining--;
       }
     }
-    return false;
-  };
-  if (visit(root)) return;
-  const range = document.createRange();
-  if (last.node) range.setStart(last.node, last.node.length);
-  else range.selectNodeContents(root);
-  range.collapse(false);
-  const selection = window.getSelection();
-  selection?.removeAllRanges();
-  selection?.addRange(range);
+    return [root, root.childNodes.length];
+  }
+  const [anchorNode, anchorOffset] = boundary(anchor);
+  const [focusNode, focusOffset] = boundary(focus);
+  window.getSelection()?.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
 }
 
 type EditingMember = {
@@ -172,6 +157,19 @@ function syncEditableClusterStyles(root: HTMLElement, members: EditingMember[]) 
   }
 }
 
+export type CanvasHistoryHandle = {
+  isComposing: () => boolean;
+  consumeHistoryRequest: () => boolean;
+};
+export type CanvasHistoryRestore = { pageId: string; range?: TextSelection };
+export type CanvasTextChange = {
+  target: EditTarget;
+  text: string;
+  before: TextSelection;
+  after: TextSelection;
+  mergeType?: string;
+};
+
 type Props = {
   workId: string;
   pageId: string;
@@ -182,9 +180,13 @@ type Props = {
   onSelect: (target: SelectionTarget | null) => void;
   onEditStart: (target: EditTarget) => void;
   onEditEnd: () => void;
-  onMove: (target: SelectionTarget, dx: number, dy: number) => void;
-  onGuidesChange: (guides: DrawingGuide[]) => void;
-  onTextChange: (target: EditTarget, sourceText: string, caretOffset: number) => void;
+  onMove: (target: SelectionTarget, dx: number, dy: number, nudge?: string) => void;
+  onGuidesChange: (guides: DrawingGuide[], label: string) => void;
+  onTextChange: (change: CanvasTextChange) => void;
+  historyHandle: Ref<CanvasHistoryHandle>;
+  historyRestore: CanvasHistoryRestore | null;
+  onHistory: (direction: HistoryDirection) => void;
+  onCloseHistoryGroup: () => void;
 };
 
 export function SceneCanvas({
@@ -200,6 +202,10 @@ export function SceneCanvas({
   onMove,
   onGuidesChange,
   onTextChange,
+  historyHandle,
+  historyRestore,
+  onHistory,
+  onCloseHistoryGroup,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -229,8 +235,13 @@ export function SceneCanvas({
     axis: 'x' | 'y';
     offset: number;
   } | null>(null);
-  const textInput = useRef<HTMLTextAreaElement | HTMLDivElement>(null);
-  const initializedClusterEditorKey = useRef<string | null>(null);
+  const textInput = useRef<TextInput>(null);
+  const initializedEditorKey = useRef<string | null>(null);
+  const handledRestore = useRef<CanvasHistoryRestore | null>(null);
+  const beforeInput = useRef<{ range: TextSelection; type: string } | null>(null);
+  const lastTextSelection = useRef<TextSelection | null>(null);
+  const composition = useRef<{ before: TextSelection; ended: boolean } | null>(null);
+  const [compositionDraft, setCompositionDraft] = useState<{ content: PageContent; text: string } | null>(null);
   const caretOffset = useRef<number | null>(null);
   const [caretOffsetValue, setCaretOffsetValue] = useState<number | null>(null);
   const [scale, setScale] = useState(1);
@@ -250,7 +261,7 @@ export function SceneCanvas({
     ? preview.target.memberNodeIds.length > 1
       ? translateSceneNodes(scene, preview.target.memberNodeIds, preview.dx, preview.dy)
       : translateScene(scene, preview.target.selectionRootId, preview.dx, preview.dy)
-    : scene, [scene, preview]);
+    : compositionDraft?.content.scene ?? scene, [scene, preview, compositionDraft]);
   const ratio = scene.page.width / scene.page.height;
   sceneRef.current = scene;
 
@@ -273,11 +284,17 @@ export function SceneCanvas({
     : editingNode ? textLayout(scene, editingNode, editor) : null;
   const style = editingMembers[0]?.style || editingNode?.text.paragraphs[0]?.runs[0]?.style || null;
   const editingTop = layout && style ? inputTop(style, layout) : 0;
+  const caretCluster = compositionDraft && editingCluster
+    ? findTextCluster(renderedScene, editingCluster.id, compositionDraft.content.editor.clusters)
+    : editingCluster;
+  const caretNode = compositionDraft && editingNode
+    ? renderedScene.nodes.find((node): node is TextNode => node.id === editingNode.id && node.kind === 'text')
+    : editingNode;
   const caretFrame = editingTarget && caretOffsetValue !== null
-    ? editingCluster
-      ? clusterCaretRect(scene, editingCluster, caretOffsetValue)
-      : editingNode
-        ? textCaretRect(editingNode, caretOffsetValue)
+    ? caretCluster
+      ? clusterCaretRect(renderedScene, caretCluster, caretOffsetValue)
+      : caretNode
+        ? textCaretRect(caretNode, caretOffsetValue)
         : null
     : null;
 
@@ -349,31 +366,35 @@ export function SceneCanvas({
 
   useLayoutEffect(() => {
     const input = textInput.current;
-    if (editingKey && input) {
-      let enteredCluster = false;
-      if (input instanceof HTMLDivElement) {
-        if (initializedClusterEditorKey.current !== editingKey) {
-          populateEditableCluster(input, editingMembers);
-          initializedClusterEditorKey.current = editingKey;
-          enteredCluster = true;
-        }
-        syncEditableClusterStyles(input, editingMembers);
-      }
-      if (document.activeElement !== input) input.focus({ preventScroll: true });
-      if (caretOffset.current !== null) {
-        setCaretOffsetValue(caretOffset.current);
-        if (input instanceof HTMLTextAreaElement) input.setSelectionRange(caretOffset.current, caretOffset.current);
-        else setEditableCaret(input, caretOffset.current);
-      } else if (enteredCluster) {
-        setCaretOffsetValue(editingText.length);
-        setEditableCaret(input, editingText.length);
-      }
-    } else if (!editingKey) {
-      initializedClusterEditorKey.current = null;
+    const restore = historyRestore?.pageId === pageId && historyRestore !== handledRestore.current ? historyRestore : null;
+    if (restore) handledRestore.current = restore;
+    if (!editingKey || !input) {
+      initializedEditorKey.current = null;
+      composition.current = null;
+      setCompositionDraft(null);
+      beforeInput.current = null;
+      lastTextSelection.current = null;
       setCaretOffsetValue(null);
+      if (restore) host.current?.focus({ preventScroll: true });
+      return;
     }
+    if (composition.current) return;
+    const entering = initializedEditorKey.current !== editingKey;
+    const position = caretOffset.current ?? editingText.length;
+    const range = restore?.range ?? (restore ? inputSelection(input) ?? lastTextSelection.current : null) ??
+      { anchor: position, focus: position };
+    if (entering || restore) {
+      if (input instanceof HTMLDivElement) populateEditableCluster(input, editingMembers);
+      input.focus({ preventScroll: true });
+      setInputSelection(input, range);
+      lastTextSelection.current = range;
+      beforeInput.current = null;
+      setCaretOffsetValue(range.focus);
+    }
+    initializedEditorKey.current = editingKey;
     caretOffset.current = null;
-  }, [editingKey, editingText, editingCluster?.memberNodeIds, editingNode?.id, editingMembers]);
+    if (input instanceof HTMLDivElement) syncEditableClusterStyles(input, editingMembers);
+  }, [editingKey, editingText, editingMembers, historyRestore, pageId]);
 
   const clearPress = useCallback(() => {
     const active = press.current;
@@ -394,6 +415,141 @@ export function SceneCanvas({
     setGuidePreview(null);
     setHoveredGuideAxis(null);
   }, []);
+
+  useImperativeHandle(historyHandle, () => ({
+    isComposing: () => !!composition.current,
+    consumeHistoryRequest: () => {
+      if (composition.current) return true;
+      if (!press.current && !guideDrag.current) return false;
+      clearPress();
+      clearGuideDrag();
+      return true;
+    },
+  }), [clearPress, clearGuideDrag]);
+
+  function readText(input: TextInput) {
+    return (input instanceof HTMLTextAreaElement ? input.value : editableContent(input)).replace(/\r\n?/g, '\n');
+  }
+
+  function readSelection(input: TextInput, text: string): TextSelection {
+    return inputSelection(input) ?? { anchor: text.length, focus: text.length };
+  }
+
+  function historyDirection(event: InputEvent): HistoryDirection | undefined {
+    if (event.inputType === 'historyUndo') return 'undo';
+    if (event.inputType === 'historyRedo') return 'redo';
+  }
+
+  useLayoutEffect(() => {
+    const input = textInput.current;
+    if (!input) return;
+    const capture: EventListener = (event) => {
+      if (!(event instanceof InputEvent)) return;
+      const direction = historyDirection(event);
+      if (direction) {
+        if (event.cancelable) {
+          event.preventDefault();
+          onHistory(direction);
+        }
+        return;
+      }
+      const range = inputSelection(input!);
+      beforeInput.current = range ? { range, type: event.inputType } : null;
+    };
+    input.addEventListener('beforeinput', capture);
+    return () => input.removeEventListener('beforeinput', capture);
+  }, [editingKey, onHistory]);
+
+  function finishComposition(input: TextInput) {
+    const active = composition.current;
+    if (!active || !editingTarget) return;
+    const text = readText(input);
+    const after = readSelection(input, text);
+    composition.current = null;
+    beforeInput.current = null;
+    setCompositionDraft(null);
+    lastTextSelection.current = after;
+    setCaretOffsetValue(after.focus);
+    onTextChange({ target: editingTarget, text, before: active.before, after });
+  }
+
+  function handleTextInput(input: TextInput, event: Event) {
+    if (!editingTarget) return;
+    const native = event as InputEvent;
+    const direction = historyDirection(native);
+    if (direction) {
+      if (composition.current) return;
+      const range = lastTextSelection.current ?? { anchor: editingText.length, focus: editingText.length };
+      if (input instanceof HTMLTextAreaElement) input.value = editingText;
+      else populateEditableCluster(input, editingMembers);
+      setInputSelection(input, range);
+      beforeInput.current = null;
+      onHistory(direction);
+      return;
+    }
+    const text = readText(input);
+    const after = readSelection(input, text);
+    const active = composition.current;
+    if (active?.ended) {
+      finishComposition(input);
+      return;
+    }
+    if (active) {
+      const draft = editPageText({ scene, editor }, editingTarget, { input: { text, offset: after.focus } });
+      setCompositionDraft({ content: draft, text });
+      setCaretOffsetValue(after.focus);
+      return;
+    }
+    const pending = beforeInput.current;
+    beforeInput.current = null;
+    const before = pending?.range ?? lastTextSelection.current ?? after;
+    lastTextSelection.current = after;
+    setCaretOffsetValue(after.focus);
+    const type = native.inputType || pending?.type;
+    const mergeType = before.anchor === before.focus && after.anchor === after.focus &&
+      (type === 'insertText' || type === 'deleteContentBackward' || type === 'deleteContentForward') ? type : undefined;
+    onTextChange({ target: editingTarget, text, before, after, mergeType });
+  }
+
+  const textEvents = {
+    onCompositionStart: (event: React.CompositionEvent<TextInput>) => {
+      const input = event.currentTarget;
+      composition.current = { before: readSelection(input, readText(input)), ended: false };
+      onCloseHistoryGroup();
+    },
+    onCompositionEnd: (event: React.CompositionEvent<TextInput>) => {
+      const active = composition.current;
+      if (!active) return;
+      const input = event.currentTarget;
+      active.ended = true;
+      queueMicrotask(() => {
+        if (composition.current === active && textInput.current === input) finishComposition(input);
+      });
+    },
+    onSelect: (event: React.SyntheticEvent<TextInput>) => {
+      const range = inputSelection(event.currentTarget);
+      if (range) {
+        lastTextSelection.current = range;
+        setCaretOffsetValue(range.focus);
+      }
+    },
+    onKeyDown: (event: ReactKeyboardEvent<TextInput>) => {
+      if (event.nativeEvent.isComposing || composition.current) return;
+      if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
+        event.preventDefault();
+        event.stopPropagation();
+        onEditEnd();
+        host.current?.focus({ preventScroll: true });
+      } else if (/^(Arrow|Home|End|Page)/.test(event.key) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
+        onCloseHistoryGroup();
+      }
+    },
+    onPointerDown: (event: ReactPointerEvent<TextInput>) => {
+      event.stopPropagation();
+      onCloseHistoryGroup();
+    },
+    onBlur: onCloseHistoryGroup,
+  };
 
   useEffect(() => {
     const clearGesture = () => {
@@ -551,7 +707,7 @@ export function SceneCanvas({
         return position < 0 || position > extent ? [] : [{ ...guide, position }];
       });
       clearGuideDrag();
-      onGuidesChange(guides);
+      onGuidesChange(guides, position < 0 || position > extent ? '删除参考线' : '移动参考线');
       return;
     }
     const active = press.current;
@@ -650,7 +806,7 @@ export function SceneCanvas({
             : null;
     if (!delta) return;
     event.preventDefault();
-    onMove(selected, delta.x, delta.y);
+    onMove(selected, delta.x, delta.y, `${event.key}:${distance}`);
   }
 
   function keyUp(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -768,23 +924,9 @@ export function SceneCanvas({
             ref={textInput as React.RefObject<HTMLTextAreaElement>}
             className="scene-text-editor"
             aria-label="文字内容"
-            value={editingText}
-            onChange={(event) => {
-              const nextCaretOffset = event.currentTarget.selectionStart;
-              setCaretOffsetValue(nextCaretOffset);
-              onTextChange(editingTarget, event.currentTarget.value, nextCaretOffset);
-            }}
-            onSelect={(event) => setCaretOffsetValue(event.currentTarget.selectionStart)}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
-                event.preventDefault();
-                event.stopPropagation();
-                onEditEnd();
-                host.current?.focus({ preventScroll: true });
-              }
-            }}
-            onPointerDown={(event) => event.stopPropagation()}
+            value={compositionDraft?.text ?? editingText}
+            {...textEvents}
+            onInput={(event) => handleTextInput(event.currentTarget, event.nativeEvent)}
             style={{
               ...inputTypography(style, layout),
               left: layout.box.x * scale,
@@ -810,24 +952,8 @@ export function SceneCanvas({
             aria-multiline="true"
             aria-label="文字内容"
             data-editing-kind={editingTarget.kind}
-            onInput={(event) => {
-              const root = event.currentTarget;
-              const nextText = editableContent(root);
-              const nextCaretOffset = editableSelectionOffset(root) ?? nextText.length;
-              caretOffset.current = nextCaretOffset;
-              setCaretOffsetValue(nextCaretOffset);
-              onTextChange(editingTarget, nextText, nextCaretOffset);
-            }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
-                event.preventDefault();
-                event.stopPropagation();
-                onEditEnd();
-                host.current?.focus({ preventScroll: true });
-              }
-            }}
-            onPointerDown={(event) => event.stopPropagation()}
+            {...textEvents}
+            onInput={(event) => handleTextInput(event.currentTarget, event.nativeEvent)}
             style={{
               ...inputTypography(style, layout),
               left: layout.box.x * scale,

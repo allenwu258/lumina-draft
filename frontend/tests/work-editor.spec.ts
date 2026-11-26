@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import type { SceneIR, TextNode, TextStyle } from '@lumina/scene-core';
 import type { WorkEditorState } from '../src/works/scene-edit';
@@ -183,6 +183,200 @@ function multilineClusterScene(): SceneIR {
   }));
   return scene;
 }
+
+async function mockHistoryWork(page: Page, scenes: unknown[]) {
+  const pages = scenes.map((scene, index) => ({
+    id: `history-${index + 1}`, position: index + 1, title: `历史第 ${index + 1} 页`,
+    scene: scene as SceneIR, editor: { version: 2, text: {}, clusters: {} } as WorkEditorState,
+  }));
+  let name = '历史测试';
+  let revision = 1;
+  const beforeSave: { wait?: () => Promise<void> } = {};
+  const exportControl = { finish: false, requests: [] as { revision: number; title: string; x: number }[] };
+  const savedPages: string[] = [];
+  const exportRecord = () => ({
+    id: 'history-export', status: exportControl.finish ? 'SUCCEEDED' : 'QUEUED', work_revision: exportControl.requests[0]?.revision,
+    error: null, download_url: '/api/v1/exports/history-export/file', filename: '历史测试.pptx',
+  });
+  await page.route('**/api/v1/exports/history-export**', (route) => route.request().url().endsWith('/file')
+    ? route.fulfill({ body: 'pptx', contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' })
+    : route.fulfill({ json: exportRecord() }));
+  const work = () => ({
+    id: 'history', name, type: 'presentation', revision, page_count: pages.length, latest_export: null,
+    pages: pages.map(({ id, position, title }) => ({ id, position, title })),
+  });
+  await page.route('**/api/v1/works/history**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/exports')) {
+      const version = request.postDataJSON().expected_revision;
+      expect(version).toBe(revision);
+      exportControl.requests.push({ revision, title: name, x: pages[0].scene.nodes.find(({ id }) => id === 'box')!.frame.x });
+      return route.fulfill({ status: 202, json: exportRecord() });
+    }
+    const entry = pages.find(({ id }) => path.endsWith('/' + id));
+    if (entry) {
+      if (request.method() === 'PUT') {
+        const body = request.postDataJSON();
+        expect(body.base_revision).toBe(revision);
+        savedPages.push(entry.id);
+        await beforeSave.wait?.();
+        entry.scene = body.scene;
+        entry.editor = body.editor;
+        revision++;
+        return route.fulfill({ json: { work_revision: revision, editor: entry.editor } });
+      }
+      return route.fulfill({ json: entry });
+    }
+    if (request.method() === 'PATCH') {
+      const body = request.postDataJSON();
+      expect(body.base_revision).toBe(revision);
+      name = body.name;
+      revision++;
+    }
+    return route.fulfill({ json: work() });
+  });
+  await page.goto('/edit/history');
+  return { pages, beforeSave, savedPages, exportControl };
+}
+
+async function historyCanvasPoint(page: Page, x: number, y: number) {
+  const canvas = page.getByLabel('作品页面预览');
+  await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) =>
+    element.getContext('2d')!.getImageData(1, 1, 1, 1).data[3],
+  )).toBe(255);
+  const bounds = (await canvas.boundingBox())!;
+  return { x: bounds.x + x * bounds.width / 800, y: bounds.y + y * bounds.height / 450 };
+}
+
+test('undoes a confirmed IME edit and groups adjacent typing in a text box', async ({ page }) => {
+  await mockHistoryWork(page, [editableScene()]);
+  const box = await historyCanvasPoint(page, 160, 112);
+  await page.mouse.dblclick(box.x, box.y);
+  const input = page.getByRole('textbox', { name: '文字内容' });
+  await input.press('End');
+  const client = await page.context().newCDPSession(page);
+  await client.send('Input.imeSetComposition', { text: 'ceshi', selectionStart: 5, selectionEnd: 5 });
+  await expect(input).toHaveValue('纵横家思想ceshi');
+  await expect(page.getByRole('button', { name: '保存', exact: true })).toBeDisabled();
+  await client.send('Input.insertText', { text: '测试' });
+  await expect(input).toHaveValue('纵横家思想测试');
+  await input.press('Control+z');
+  await expect(input).toHaveValue('纵横家思想');
+  await expect(input).toBeFocused();
+  await expect.poll(() => input.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(5);
+  await input.press('Control+Shift+z');
+  await expect(input).toHaveValue('纵横家思想测试');
+  await input.pressSequentially('abc');
+  await input.press('Control+z');
+  await expect(input).toHaveValue('纵横家思想测试');
+  await input.press('Control+z');
+  await expect(input).toHaveValue('纵横家思想');
+  await input.press('End');
+  await input.press('Enter');
+  await expect(input).toHaveValue('纵横家思想\n');
+  await input.press('Control+z');
+  await expect(input).toHaveValue('纵横家思想');
+  await input.press('Control+y');
+  await expect(input).toHaveValue('纵横家思想\n');
+});
+
+test('restores a text cluster, its range direction, and the next edit after undo', async ({ page }) => {
+  await mockHistoryWork(page, [multilineClusterScene()]);
+  const box = await historyCanvasPoint(page, 617, 217);
+  await page.mouse.dblclick(box.x, box.y);
+  const input = page.getByRole('textbox', { name: '文字内容' });
+  const read = () => input.evaluate((el) => el.innerText);
+  const original = await read();
+  await input.evaluate((el) => {
+    const node = el.querySelectorAll('[data-node-id]')[1].firstChild!;
+    window.getSelection()!.setBaseAndExtent(node, 2, node, 0);
+  });
+  await page.keyboard.insertText('待办');
+  await expect.poll(read).not.toBe(original);
+  const edited = await read();
+  const undo = page.getByRole('button', { name: '撤销', exact: true });
+  const redo = page.getByRole('button', { name: '重做', exact: true });
+  await undo.click();
+  await expect.poll(read).toBe(original);
+  await expect(input).toBeFocused();
+  expect(await input.evaluate(() => {
+    const selection = window.getSelection()!;
+    return [selection.direction, selection.toString()];
+  })).toEqual(['backward', '：完']);
+  await input.evaluate((el) => el.dispatchEvent(new InputEvent('beforeinput', {
+    bubbles: true, cancelable: true, inputType: 'historyRedo',
+  })));
+  await expect.poll(read).toBe(edited);
+  await input.press('Control+z');
+  await expect.poll(read).toBe(original);
+  await page.keyboard.insertText('完成');
+  await expect(redo).toBeDisabled();
+  await expect.poll(read).not.toBe(edited);
+});
+
+test('undoes across pages and keeps a late save from replacing the restored content', async ({ page }) => {
+  const fixture = await mockHistoryWork(page, [editableScene(), editableScene()]);
+  const select = async () => {
+    const point = await historyCanvasPoint(page, 155, 112);
+    await page.mouse.click(point.x, point.y);
+  };
+  const canvas = page.getByRole('group', { name: '作品编辑画布' });
+  const selected = page.getByTestId('scene-selection');
+  const save = page.getByRole('button', { name: '保存', exact: true });
+  let releaseSave = () => {};
+  const waitForSave = new Promise<void>((resolve) => { releaseSave = resolve; });
+  await select();
+  const original = (await selected.boundingBox())!.x;
+  await canvas.press('ArrowRight');
+  await canvas.press('ArrowRight');
+  const next = (await selected.boundingBox())!.x;
+  expect(next).toBeGreaterThan(original);
+  await page.getByRole('button', { name: /历史第 2 页/ }).click();
+  await select();
+  await canvas.press('Shift+ArrowLeft');
+  fixture.beforeSave.wait = () => waitForSave;
+  await save.click();
+  await expect.poll(() => fixture.savedPages).toEqual(['history-1', 'history-2']);
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+z');
+  await expect(page.getByText('第 1 页 · 历史第 1 页')).toBeVisible();
+  await expect.poll(async () => (await selected.boundingBox())!.x).toBeCloseTo(original, 1);
+  releaseSave();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(page.getByText('已保存 · v5')).toBeVisible();
+  expect(fixture.savedPages).toEqual(['history-1', 'history-2', 'history-1', 'history-2']);
+  expect(fixture.pages.map(({ scene }) => scene.nodes.find(({ id }) => id === 'box')!.frame.x)).toEqual([120, 120]);
+  await canvas.press('Control+y');
+  await expect.poll(async () => (await selected.boundingBox())!.x).toBeCloseTo(next, 1);
+  await canvas.press('Control+y');
+  await expect(page.getByText('第 2 页 · 历史第 2 页')).toBeVisible();
+});
+
+test('exports the undo state selected at click time while editing continues', async ({ page }) => {
+  const fixture = await mockHistoryWork(page, [editableScene()]);
+  const title = page.getByRole('textbox', { name: '作品名称' });
+  await title.fill('改名之后');
+  const point = await historyCanvasPoint(page, 155, 112);
+  await page.mouse.click(point.x, point.y);
+  const canvas = page.getByRole('group', { name: '作品编辑画布' });
+  await canvas.press('ArrowRight');
+  await canvas.press('Control+z');
+  await canvas.press('Control+z');
+  await expect(title).toHaveValue('历史测试');
+  await canvas.press('Control+y');
+  await expect(title).toHaveValue('改名之后');
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出并下载 PPTX' }).click();
+  await expect.poll(() => fixture.exportControl.requests).toEqual([{ revision: 2, title: '改名之后', x: 120 }]);
+  await canvas.press('Control+y');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByText('已保存 · v3')).toBeVisible();
+  fixture.exportControl.finish = true;
+  expect((await download).suggestedFilename()).toBe('历史测试.pptx');
+  expect(fixture.pages[0].scene.nodes.find(({ id }) => id === 'box')!.frame.x).toBe(121);
+});
 
 test('preserves padded text anchors while editing, aligning, dragging and reopening', async ({ page }) => {
   const savedNames: string[] = [];
@@ -836,6 +1030,19 @@ test('snaps dragged selections to nearby objects and lets Alt bypass snapping', 
   const pageCentered = await selection.boundingBox();
   expect(pageCentered).not.toBeNull();
   expect((pageCentered!.x - bounds!.x) / scale).toBeCloseTo(220, 0);
+  await host.press('Control+z');
+  expect((await selection.boundingBox())!.x).toBeCloseTo(unsnapped!.x, 1);
+  await host.press('Control+y');
+  expect((await selection.boundingBox())!.x).toBeCloseTo(pageCentered!.x, 1);
+
+  const dragCanceled = point(350, 160);
+  await page.mouse.move(dragCanceled.x, dragCanceled.y);
+  await page.mouse.down();
+  await page.mouse.move(dragCanceled.x - 40, dragCanceled.y + 20);
+  await expect(host).toHaveAttribute('data-gesture', 'dragging');
+  await page.keyboard.press('Control+z');
+  await page.mouse.up();
+  expect((await selection.boundingBox())!.x).toBeCloseTo(pageCentered!.x, 1);
 });
 
 test('positions objects at equal gaps, on a guide, and on a grid and reopens the saved page', async ({ page }) => {
@@ -952,5 +1159,9 @@ test('positions objects at equal gaps, on a guide, and on a grid and reopens the
   await page.mouse.down();
   await moveTo(820, 60);
   await page.mouse.up();
+  await expect(guide).toHaveCount(0);
+  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await expect(guide).toHaveCount(1);
+  await page.getByRole('button', { name: '重做', exact: true }).click();
   await expect(guide).toHaveCount(0);
 });

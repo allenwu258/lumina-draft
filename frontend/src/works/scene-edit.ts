@@ -8,6 +8,7 @@ import type {
   TextAlign,
   WorkTextLayout,
 } from '@lumina/scene-core';
+import { hasEditorText } from '@lumina/scene-core';
 import { editableNodeText, textClusterMap, type TextCluster, type TextClusterRange } from './text-cluster';
 
 export type { TextAlign };
@@ -37,7 +38,6 @@ export type SelectionTarget = {
 };
 export type EditTarget = { kind: 'node' | 'cluster'; id: string };
 
-const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const union = (left: Rect, right: Rect): Rect => {
   const x = Math.min(left.x, right.x);
   const y = Math.min(left.y, right.y);
@@ -313,6 +313,8 @@ function editableGap(value: string) {
 }
 
 function editableFragments(node: TextNode): EditableFragment[] {
+  if (hasEditorText(node)) return node.text.lines.flatMap(({ fragments }) =>
+    fragments.map((fragment) => ({ fragment, offset: fragment.sourceStart })));
   const fragments: EditableFragment[] = [];
   let offset = 0;
   let previousEnd: number | null = null;
@@ -412,14 +414,9 @@ export function distributeClusterText(
   const lineBreakBeforeNodeIds = cluster.members.slice(1).flatMap((member, index) => {
     if (!member.lineBreakBefore) return [];
     const separatorOffset = cluster.ranges[index + 1].start - 1;
-    let nextSeparatorOffset: number | null;
-    if (separatorOffset < start) nextSeparatorOffset = separatorOffset;
-    else if (separatorOffset >= oldEnd) nextSeparatorOffset = separatorOffset + replacementDelta;
-    else {
-      const insertedBreak = inserted.indexOf('\n');
-      nextSeparatorOffset = insertedBreak < 0 ? null : start + insertedBreak;
-    }
-    return nextSeparatorOffset !== null && nextText[nextSeparatorOffset] === '\n'
+    if (separatorOffset >= start && separatorOffset < oldEnd) return [];
+    const nextSeparatorOffset = separatorOffset < start ? separatorOffset : separatorOffset + replacementDelta;
+    return nextText[nextSeparatorOffset] === '\n'
       ? [member.nodeId]
       : [];
   });
@@ -652,9 +649,10 @@ export function reflowTextNode(
   layout: WorkTextLayout,
   styleOverride?: Partial<TextStyle>,
 ): SceneIR {
-  const result = clone(scene);
-  const node = result.nodes.find((item): item is TextNode => item.id === nodeId && item.kind === 'text');
-  if (!node) return scene;
+  const original = scene.nodes.find((item): item is TextNode => item.id === nodeId && item.kind === 'text');
+  if (!original) return scene;
+  const node = { ...original };
+  const result = { ...scene, nodes: scene.nodes.map((item) => item === original ? node : item) };
   const style = { ...firstStyle(node), ...styleOverride };
   const { box, baseline: firstBaseline, lineHeight } = layout;
   const measure = document.createElement('canvas').getContext('2d')!;
@@ -753,11 +751,11 @@ export function reflowTextCluster(
     .filter((member) => member.lineBreakBefore)
     .map((member) => member.nodeId),
 ): SceneIR {
-  const result = clone(scene);
-  const nodes = new Map(result.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
+  const nodes = new Map(scene.nodes.filter((node): node is TextNode => node.kind === 'text').map((node) => [node.id, node]));
   const members = cluster.members.map((member) => {
-    const node = nodes.get(member.nodeId);
-    if (!node) return null;
+    const original = nodes.get(member.nodeId);
+    if (!original) return null;
+    const node = { ...original };
     const sourceText = memberTexts[member.nodeId] ?? member.text;
     const style = { ...firstStyle(node), ...styleOverride };
     const span = document.createElement('span');
@@ -777,6 +775,8 @@ export function reflowTextCluster(
     return { member, node, sourceText, style, span, textNode };
   }).filter((entry): entry is NonNullable<typeof entry> => !!entry);
   if (members.length !== cluster.memberNodeIds.length) return scene;
+  const replacements = new Map(members.map(({ node }) => [node.id, node]));
+  const result = { ...scene, nodes: scene.nodes.map((node) => replacements.get(node.id) ?? node) };
 
   const rootStyle = members[0].style;
   const mirror = document.createElement('div');

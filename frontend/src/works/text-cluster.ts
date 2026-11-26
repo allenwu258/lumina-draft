@@ -1,4 +1,4 @@
-import { deriveTextClusters } from '@lumina/scene-core';
+import { deriveTextClusters, hasEditorText, visibleText } from '@lumina/scene-core';
 import type { SavedTextCluster, SceneIR, TextNode } from '@lumina/scene-core';
 export {
   deriveTextClusters as textClusters,
@@ -12,15 +12,8 @@ export type {
 } from '@lumina/scene-core';
 
 export function editableNodeText(node: TextNode) {
-  return node.text.lines.flatMap((line) => line.fragments)
-    .filter((fragment) => fragment.displayText.length > 0)
-    .reduce((text, fragment, index, fragments) => {
-      if (index === 0) return fragment.displayText;
-      const previous = fragments[index - 1];
-      const gap = node.text.sourceText.slice(previous.sourceEnd, fragment.sourceStart);
-      const breaks = gap.match(/\r\n|\r|\n/g);
-      return text + (breaks?.join('') || (gap.trim() ? ' ' : '')) + fragment.displayText;
-    }, '');
+  return hasEditorText(node) || node.text.lines.some(({ fragments }) => fragments.some(({ displayText }) => !!displayText))
+    ? visibleText(node) : '';
 }
 
 export function textClusterMap(scene: SceneIR, saved?: Record<string, SavedTextCluster>) {
