@@ -40,6 +40,14 @@ import {
 import { editPageText } from './work-text-edit';
 import type { HistoryDirection, PageContent, TextSelection } from './work-history';
 
+function canvasSelectionStatus(editingTarget: EditTarget | null, selected: SelectionTarget | null) {
+  if (editingTarget) return '正在编辑文本。按 Escape 返回对象选择。';
+  if (selected?.locked) return '已选中合成内容，无法编辑。';
+  if (selected?.textNodeId) return '已选中文本对象。再次单击文字，或按 Enter/F2 编辑。';
+  if (selected) return '已选中元素。方向键可微移，Shift+方向键可快速移动。';
+  return '';
+}
+
 function editableContent(node: Node): string {
   let value = '';
   for (const child of Array.from(node.childNodes)) {
@@ -612,6 +620,7 @@ export function SceneCanvas({
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
+    setHoveredGuideAxis(null);
     const { target, onEdge } = targetAt(position);
     if (editingTarget) onEditEnd();
     updateHovered(event.pointerType === 'touch' ? null : target);
@@ -619,7 +628,6 @@ export function SceneCanvas({
     if (!target || target.locked) return;
     const frame = selectionBounds(scene, target, editor);
     if (!frame) return;
-    setHoveredGuideAxis(null);
     press.current = {
       pointerId: event.pointerId,
       target,
@@ -821,10 +829,18 @@ export function SceneCanvas({
     ? selectionBounds(scene, hovered, editor)
     : null;
   const guideAxis = guidePreview?.axis ?? hoveredGuideAxis;
+  const selectionState = editingTarget
+    ? 'editing'
+    : selected
+      ? selected.locked ? 'locked' : 'selected'
+      : hovered
+        ? hovered.locked ? 'hovered-locked' : 'hovered'
+        : 'idle';
   let cursor = 'default';
   if (!editingTarget) {
-    if (pressed) cursor = 'grabbing';
-    else if (guideAxis) cursor = guideAxis === 'x' ? 'ew-resize' : 'ns-resize';
+    if (guidePreview || guideAxis) cursor = guideAxis === 'x' ? 'ew-resize' : 'ns-resize';
+    else if (preview) cursor = 'grabbing';
+    else if (pressed) cursor = 'grab';
     else if (hovered) cursor = hovered.locked ? 'not-allowed' : 'grab';
   }
 
@@ -842,6 +858,7 @@ export function SceneCanvas({
         tabIndex={0}
         aria-label="作品编辑画布"
         role="group"
+        data-selection-state={selectionState}
         data-gesture={guidePreview ? 'dragging-guide' : preview ? 'dragging' : pressed ? 'pressed' : undefined}
         style={{ '--page-ratio': ratio, cursor } as CSSProperties}
         onPointerDown={pointerDown}
@@ -914,10 +931,8 @@ export function SceneCanvas({
             {selected?.locked && <span className="scene-lock-label" aria-hidden="true">合成内容 · 无法编辑</span>}
           </div>
         )}
-        <span className="scene-selection-status" role="status">
-          {editingTarget ? '正在编辑文本' : selected?.locked ? '已选中合成内容，无法编辑' :
-            selected && selected.memberNodeIds.length > 1 ? '已选中文本组，双击编辑' :
-              selected?.textNodeId ? '已选中文本框，按 Enter 编辑' : selected ? '已选中元素' : ''}
+        <span className="scene-selection-status" data-testid="scene-selection-status" role="status" aria-atomic="true">
+          {canvasSelectionStatus(editingTarget, selected)}
         </span>
         {editingTarget?.kind === 'node' && editingNode && layout && style && (
           <textarea

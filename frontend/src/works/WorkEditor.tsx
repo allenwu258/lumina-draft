@@ -448,7 +448,9 @@ export function WorkEditor({ workId }: { workId: string }) {
               if (event.key === 'Enter') void saveChanges().catch(() => undefined);
               else if (event.key === 'Escape') setNameDraft(null);
             }} />
-          <span role="status">{saving ? '正在保存' : dirty ? '未保存' : `已保存 · v${work.revision}`}</span>
+          <span role="status" aria-atomic="true" data-save-state={saving ? 'saving' : dirty ? 'dirty' : 'saved'}>
+            {saving ? '正在保存' : dirty ? '未保存' : `已保存 · v${work.revision}`}
+          </span>
         </div>
         {selectedStyle && (
           <div className="work-editor-toolbar" aria-label="文字格式工具栏">
@@ -475,7 +477,12 @@ export function WorkEditor({ workId }: { workId: string }) {
           <button className="primary-button" disabled={exporting || exportActive} onClick={() => void startExport()}>{exporting || exportActive ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}{exporting || exportActive ? '正在导出' : exportRecord?.status === 'FAILED' && exportRecord.work_revision === work.revision ? '重试并下载 PPTX' : '导出并下载 PPTX'}</button>
         </div>
       </header>
-      {(error || exportError) && <div className="work-editor-error" role="alert">{error || exportError}</div>}
+      {(error || exportError) && (
+        <div className="work-editor-feedback">
+          {error && <div className="work-editor-error" role="alert"><strong>编辑器提示</strong><span>{error}</span></div>}
+          {exportError && <div className="work-editor-export-error" role="alert"><strong>PPTX 导出失败</strong><span>{exportError}</span></div>}
+        </div>
+      )}
       <div className="work-editor-body">
         <aside className="work-pages">
           <div className="work-pages-heading"><span>页面</span><span>{work.page_count}</span></div>

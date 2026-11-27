@@ -471,12 +471,16 @@ test('preserves padded text anchors while editing, aligning, dragging and reopen
     (element as HTMLCanvasElement).getContext('2d')!.getImageData(1, 1, 1, 1).data[3],
   )).toBe(255);
   await page.mouse.move(bounds!.x + bounds!.width * 0.2, bounds!.y + bounds!.height * 0.25);
+  await expect(host).toHaveAttribute('data-selection-state', 'hovered');
   await expect(page.getByTestId('scene-hover')).toHaveCSS('border-top-style', 'dashed');
   await expect(host).toHaveCSS('cursor', 'grab');
   await page.mouse.move(bounds!.x + bounds!.width * 0.95, bounds!.y + bounds!.height * 0.95);
   await expect(page.getByTestId('scene-hover')).toHaveCount(0);
   await page.mouse.click(bounds!.x + bounds!.width * 0.2, bounds!.y + bounds!.height * 0.25);
   await expect(page.getByTestId('scene-selection')).toBeVisible();
+  await expect(host).toHaveAttribute('data-selection-state', 'selected');
+  await expect(page.getByTestId('scene-selection-status'))
+    .toHaveText('已选中文本对象。再次单击文字，或按 Enter/F2 编辑。');
   await expect(page.getByLabel('文字内容')).toBeHidden();
   const initial = await pixels();
   const originalFrame = (await selection.boundingBox())!;
@@ -484,19 +488,24 @@ test('preserves padded text anchors while editing, aligning, dragging and reopen
   await page.mouse.click(backgroundPoint.x, backgroundPoint.y);
   expect(await selection.boundingBox()).toEqual(originalFrame);
   await page.mouse.click(textPoint.x, textPoint.y);
+  await expect(host).toHaveAttribute('data-selection-state', 'editing');
+  await expect(page.getByTestId('scene-selection-status')).toHaveText('正在编辑文本。按 Escape 返回对象选择。');
   await expect(editor).toBeFocused();
   const caret = await editor.evaluate((input: HTMLTextAreaElement) => input.selectionStart);
   expect(caret).toBeGreaterThan(0);
   expect(caret).toBeLessThan('纵横家思想'.length);
   await page.keyboard.press('Escape');
   await expect(host).toBeFocused();
+  await expect(host).toHaveAttribute('data-selection-state', 'selected');
   await expect(selection).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(host).toHaveAttribute('data-selection-state', 'idle');
   await expect(selection).toHaveCount(0);
 
   await page.mouse.move(backgroundPoint.x, backgroundPoint.y);
   await page.mouse.down();
   await expect(host).toHaveAttribute('data-gesture', 'pressed');
+  await expect(host).toHaveCSS('cursor', 'grab');
   await page.mouse.move(backgroundPoint.x + 3, backgroundPoint.y);
   await page.mouse.up();
   expect(await selection.boundingBox()).toEqual(originalFrame);
@@ -506,6 +515,7 @@ test('preserves padded text anchors while editing, aligning, dragging and reopen
   await page.mouse.down();
   await page.mouse.move(backgroundPoint.x + 20, backgroundPoint.y + 10);
   await expect(host).toHaveAttribute('data-gesture', 'dragging');
+  await expect(host).toHaveAttribute('data-selection-state', 'selected');
   await expect(host).toHaveCSS('cursor', 'grabbing');
   expect((await selection.boundingBox())!.x).toBeCloseTo(originalFrame.x + 20, 0);
   await expect(page.getByRole('button', { name: '保存' })).toBeDisabled();
@@ -545,11 +555,13 @@ test('preserves padded text anchors while editing, aligning, dragging and reopen
   await clickText();
   const editedText = '纵横家思想体系及其在战国时期所面对的政治选择与历史影响';
   await editor.fill(editedText);
+  await expect(page.locator('.work-editor-title [data-save-state="dirty"]')).toHaveText('未保存');
   await page.getByLabel('字号').fill('30');
   await page.getByRole('button', { name: '加粗' }).click();
   await page.getByRole('button', { name: '居中对齐' }).click();
   await page.getByRole('button', { name: '保存' }).click();
   await expect(page.getByText('已保存 · v2')).toBeVisible();
+  await expect(page.locator('.work-editor-title [data-save-state="saved"]')).toHaveText('已保存 · v2');
   expect(savedScene.textInventory[0].sourceText).toBe(editedText);
   expect(savedEditor.text.text.align).toBe('center');
   expect(savedScene.nodes.find((node) => node.id === 'text')?.text.paragraphs[0].runs[0].style.fontWeight).toBe('700');
@@ -1164,4 +1176,41 @@ test('positions objects at equal gaps, on a guide, and on a grid and reopens the
   await expect(guide).toHaveCount(1);
   await page.getByRole('button', { name: '重做', exact: true }).click();
   await expect(guide).toHaveCount(0);
+});
+
+test('keeps editor save and PPTX export errors separately visible', async ({ page }) => {
+  const scene = editableScene();
+  const descriptor = { id: 'feedback-page', position: 1, title: '状态反馈' };
+  const work = {
+    id: 'feedback-work',
+    name: '反馈状态测试',
+    type: 'presentation',
+    revision: 1,
+    page_count: 1,
+    pages: [descriptor],
+    latest_export: null,
+  };
+  await page.route('**/api/v1/works/feedback-work**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && path === '/api/v1/works/feedback-work')
+      return route.fulfill({ json: work });
+    if (request.method() === 'GET' && path === '/api/v1/works/feedback-work/pages/feedback-page')
+      return route.fulfill({ json: {
+        ...descriptor, scene_hash: 'a'.repeat(64), scene, editor: { version: 2, text: {}, clusters: {} },
+      } });
+    if (request.method() === 'PATCH' && path === '/api/v1/works/feedback-work')
+      return route.fulfill({ status: 503, json: { detail: { message: '保存服务暂不可用' } } });
+    throw new Error(`Unexpected request: ${request.method()} ${path}`);
+  });
+
+  await page.goto('/edit/feedback-work');
+  const title = page.getByLabel('作品名称');
+  await title.fill('保存失败后的名称');
+  await title.press('Enter');
+  await expect(page.locator('.work-editor-error')).toContainText('保存服务暂不可用');
+
+  await page.getByRole('button', { name: '导出并下载 PPTX' }).click();
+  await expect(page.locator('.work-editor-export-error')).toContainText('保存服务暂不可用');
+  await expect(page.getByRole('alert')).toHaveCount(2);
 });
